@@ -30,7 +30,7 @@ pub shareable service System {
 /// Why nothing would happen, and what to do about it. Empty when all is well.
 pub fn Powers.trouble(w: Powers) -> str {
     if w.was_refused { return "You did not allow Bloodclicker to control the mouse, so it cannot click. To be asked again, close Bloodclicker and open it again." }
-    if !w.clicks { return "This desktop does not let programs click by themselves. Sign in to an X11 session, or run tools/linux-access once and sign out and in." }
+    if !w.clicks { return "This desktop does not let programs click by themselves. Sign in to an X11 session, or run /usr/lib/bloodclicker/linux-access (tools/linux-access if you built it yourself) and sign out and in." }
     if !w.hears_keys { return "The start key cannot be heard here. In the settings of your desktop, add a shortcut that runs: bloodclicker toggle" }
     ""
 }

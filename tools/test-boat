@@ -20,7 +20,7 @@ start() {
 start check tools/check
 start x11 tools/test-clicks
 start uinput "$real_input && tools/test-uinput"
-start wayland 'sudo -n apt-get install -y -qq sway >/dev/null && sudo -n chmod 600 /dev/uinput /dev/input/event* && tools/test-wayland sway'
+start wayland 'sudo -n apt-get install -y -qq sway swaylock >/dev/null && sudo -n chmod 600 /dev/uinput /dev/input/event* && tools/test-wayland sway'
 start portals tools/test-portals
 start hyprland tools/test-hyprland
 wait

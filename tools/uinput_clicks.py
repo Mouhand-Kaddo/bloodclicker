@@ -24,6 +24,7 @@ EV_SYN, EV_KEY, EV_ABS = 0, 1, 3
 ABS_X = 0
 SYN_DROPPED = 3
 MEASURE_ATTEMPTS = 5
+HELD_WITHOUT_LEAVING_THE_CONSOLE = (29, 42)
 UI_SET_EVBIT, UI_SET_KEYBIT, UI_DEV_SETUP, UI_DEV_CREATE = 0x40045564, 0x40045565, 0x405C5503, 0x5501
 
 
@@ -177,6 +178,22 @@ def check_start_key(checks: Checks, clicker: Clicker, witness: Witness, keyboard
     witness.take()
 
 
+def check_taps(checks: Checks, clicker: Clicker, witness: Witness, keyboard: Keyboard):
+    ends = []
+    for held in (None, None, None, None, None, *HELD_WITHOUT_LEAVING_THE_CONSOLE):
+        run = clicker.run("--cps 20 --delay 300ms")
+        eventually(lambda: len(strokes(witness.seen)) > 5)
+        if held:
+            keyboard.key(held, True)
+        keyboard.key(KEY_F6, True)
+        keyboard.key(KEY_F6, False)
+        if held:
+            keyboard.key(held, False)
+        ends.append(report(run, 5)["end"])
+        witness.take()
+    checks.that("taps that are over at once stop it, alone and with other keys held", ends == ["start_key"] * len(ends), ends)
+
+
 def check_leaving(checks: Checks, clicker: Clicker, witness: Witness):
     for stop in (signal.SIGINT, signal.SIGTERM, signal.SIGKILL):
         run = clicker.run("--every 5s --hold 95 --delay 300ms")
@@ -248,6 +265,7 @@ def main():
     try:
         time.sleep(1)
         check_start_key(checks, clicker, witness, keyboard)
+        check_taps(checks, clicker, witness, keyboard)
         check_clicks(checks, clicker, witness)
         check_places(checks, clicker, witness)
         check_leaving(checks, clicker, witness)

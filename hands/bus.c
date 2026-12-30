@@ -210,6 +210,12 @@ bool find_u32_option(struct reader options, const char *name, uint32_t *value) {
     return !options.is_broken;
 }
 
+bool find_bool_option(struct reader options, const char *name, bool *value) {
+    if (!find_option(&options, name, 'b')) return false;
+    *value = get_u32(&options) != 0;
+    return !options.is_broken;
+}
+
 static int digit_of(char letter) {
     if (letter >= '0' && letter <= '9') return letter - '0';
     letter |= 0x20;

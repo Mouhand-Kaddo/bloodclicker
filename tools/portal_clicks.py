@@ -17,17 +17,21 @@ from collections.abc import Callable
 from pathlib import Path
 from xml.etree import ElementTree
 
+import dbus
 from clicker_under_test import KEY_F6, LEFT, Checks, Clicker, eventually, report
+from dbus.lowlevel import SignalMessage
 from ei_person import Person
 from wayland_clicks import Test, pairs, refuse_where_somebody_works, strokes
 from wayland_desktops import Desktop
 from wayland_wire import Window
 
 KEY_ESC, KEY_ENTER, KEY_LEFTALT, KEY_LEFTCTRL, KEY_LEFTSHIFT = 1, 28, 56, 29, 42
-KEY_S, KEY_A, KEY_I = 31, 30, 23
+KEY_S, KEY_A, KEY_I, KEY_F7 = 31, 30, 23, 65
+KEYS_HELD = {"Shift": 42, "Ctrl": 29, "Alt": 56, "Super": 125, "AltGr": 100}
+KEYS_THAT_LOCK = {"Caps Lock": 58, "Num Lock": 69}
 ROOT = Path(__file__).resolve().parent.parent
 SHELLS = {
-    "kde": ["kwin_wayland", "--virtual", "--no-lockscreen", "--width", "1280", "--height", "800", "--socket", "wayland-9"],
+    "kde": ["kwin_wayland", "--virtual", "--width", "1280", "--height", "800", "--socket", "wayland-9"],
     "gnome": ["gnome-shell", "--headless", "--no-x11", "--virtual-monitor", "1280x800", "--wayland-display", "wayland-9"],
 }
 
@@ -206,6 +210,74 @@ class PortalTest(Test):
             self.window.take()
         self.checks.that("a tap of the start key right after the first click stops it, 12 times", ends == ["start_key"] * 12, ends)
 
+    def changes(self):
+        """What a user or the desktop may change while a run goes on."""
+        person = self.person
+        for name, key in KEYS_HELD.items() if self.desktop.kind == "kde" else ():
+            self.stops_after(f"with {name} held", lambda: None, lambda key=key: person.tap(key, KEY_F7), "--start-key f7")
+        for name, key in KEYS_THAT_LOCK.items():
+            self.stops_after(f"with {name} on", lambda key=key: person.tap(key))
+            person.tap(key)
+        self.stops_after("with a tap that is over at once", lambda: None, self.tap_at_once)
+        self.stops_after("after the keyboard layout changed", lambda: self.use_layout("de"))
+        self.use_layout("us")
+        self.stops_after("after the keyboard layout changed back", lambda: None)
+        self.stops_when_covered("the screen is locked", lambda: self.say_locked(True), lambda: self.say_locked(False))
+        if self.desktop.kind == "gnome":
+            self.stops_when_covered("the overview is open", lambda: self.show_overview(True), lambda: self.show_overview(False), "--key a")
+
+    def really_locked(self):
+        run = self.clicker.run("--cps 20")
+        going = self.until_clicking()
+        screen = self.person.bus.get_object("org.freedesktop.ScreenSaver", "/ScreenSaver", introspect=False)
+        screen.Lock(dbus_interface="org.freedesktop.ScreenSaver")
+        said = report(run, 15)
+        self.checks.that("a run ends by itself on a KDE that is really locked", going and said["end"] == "refused", said)
+
+    def tap_at_once(self):
+        self.person.key(KEY_F6, True)
+        self.person.key(KEY_F6, False)
+
+    def use_layout(self, name: str):
+        if self.desktop.kind == "gnome":
+            self.ask_shell("gsettings", "set", "org.gnome.desktop.input-sources", "sources", f"[('xkb', '{name}')]")
+        else:
+            (self.desktop.folder / ".config/kxkbrc").write_text(f"[Layout]\nLayoutList={name}\nUse=true\n")
+            self.ask_shell("dbus-send", "--session", "--type=signal", "/Layouts", "org.kde.keyboard.reloadConfig")
+        time.sleep(0.5)
+
+    def ask_shell(self, *command: str):
+        said = subprocess.run(command, env=self.desktop.inside, capture_output=True, text=True, timeout=10)
+        if said.returncode:
+            print(f"note  {' '.join(command)}: {said.stdout.strip()} {said.stderr.strip()}")
+
+    def say_locked(self, is_on: bool):
+        """What the lock screen tells everybody. The desktops of this test have none, so the test says it."""
+        name, path = ("org.gnome.ScreenSaver", "/org/gnome/ScreenSaver")
+        if self.desktop.kind == "kde":
+            name, path = ("org.freedesktop.ScreenSaver", "/ScreenSaver")
+        news = SignalMessage(path, name, "ActiveChanged")
+        news.append(is_on, signature="b")
+        self.person.bus.send_message(news)
+        self.person.bus.flush()
+
+    def show_overview(self, is_on: bool):
+        shell = self.person.bus.get_object("org.gnome.Shell", "/org/gnome/Shell", introspect=False)
+        shell.Set(
+            "org.gnome.Shell", "OverviewActive", dbus.Boolean(is_on, variant_level=1), dbus_interface="org.freedesktop.DBus.Properties"
+        )
+
+    def stops_when_covered(self, name: str, cover: Callable[[], None], uncover: Callable[[], None], options: str = ""):
+        """The desktop keeps the start key to itself then, so the run has to end without it."""
+        run = self.clicker.run(f"--cps 20 {options}")
+        going = self.until_clicking()
+        cover()
+        said = report(run, 15)
+        uncover()
+        self.is_back()
+        self.checks.that(f"a run ends by itself when {name}", going and said["end"] == "refused", said)
+        self.stops_after(f"after {name} no more", lambda: None)
+
     def two_at_once(self):
         """GNOME gives a key to one program only, so the Bloodclicker that hears it tells the others."""
         first, second = self.clicker.run("--cps 20"), self.clicker.run("--cps 20")
@@ -355,9 +427,16 @@ class PortalTest(Test):
 def main():
     gc.disable()
     kind, program, driver = sys.argv[1:4]
-    parts = sys.argv[4:] or ["clicks", "places", "start_key", "early_tap", "two_at_once", "killed", "leaving", "paused"]
+    parts = sys.argv[4:] or ["clicks", "places", "start_key", "early_tap", "changes", "two_at_once", "killed", "leaving", "paused"]
     parts += [] if sys.argv[4:] else ["speed", "portal_restarted", "portal_gone", "desktop_gone"]
     signal.signal(signal.SIGINT, signal.default_int_handler)
+    checks = visit(kind, program, driver, parts)
+    if kind == "kde" and not sys.argv[4:]:
+        checks.failures += visit(kind, program, driver, ["really_locked"]).failures
+    checks.finish()
+
+
+def visit(kind: str, program: str, driver: str, parts: list[str]) -> Checks:
     with tempfile.TemporaryDirectory(prefix="bc", dir="/tmp", ignore_cleanup_errors=True) as folder:
         desktop = PortalDesktop(kind, Path(folder))
         try:
@@ -373,7 +452,7 @@ def main():
                 for log in Path(folder).glob("*.log"):
                     print(f"-- {log.name}\n{log.read_text(errors='replace')[-6000:]}")
             desktop.stop()
-    test.checks.finish()
+    return test.checks
 
 
 if __name__ == "__main__":

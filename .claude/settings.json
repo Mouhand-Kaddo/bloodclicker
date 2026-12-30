@@ -7,7 +7,7 @@
       "PowerShell(*bloodclicker run *)",
       "PowerShell(*bloodclicker.com run *)",
       "PowerShell(*bloodclicker.exe run *)",
-      "Bash(sudo *tools/linux-access*)"
+      "Bash(sudo *linux-access*)"
     ]
   }
 }

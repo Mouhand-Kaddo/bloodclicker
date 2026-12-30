@@ -2,7 +2,7 @@
 #include <stdbool.h>
 #include <stdint.h>
 
-enum { SHORTCUT_CTRL = 1, SHORTCUT_ALT = 2, SHORTCUT_SHIFT = 4 };
+enum { SHORTCUT_CTRL = 1, SHORTCUT_ALT = 2, SHORTCUT_SHIFT = 4, SHORTCUT_SUPER = 8 };
 
 bool shortcuts_open(void);
 bool shortcuts_hear_keys(void);

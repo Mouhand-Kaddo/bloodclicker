@@ -61,4 +61,4 @@ not get to a point, which was not clicked).
 - To stop a run, the user presses the start key (F6 unless changed), or send Ctrl+C (SIGINT). Do not kill the process: a button could stay held down.
 - If the run ended with `start_key`, `asked`, `corner`, `edge` or `moved`, the user stopped it. Do not start it again unasked.
 - On Linux, `bloodclicker toggle` starts or stops a Bloodclicker that is already running. Bind it to a desktop shortcut where the start key cannot be heard.
-- Do not run `tools/linux-access` yourself. Ask the user to do it.
+- Do not run `linux-access` yourself (`/usr/lib/bloodclicker/linux-access` or `tools/linux-access`). Ask the user to do it.

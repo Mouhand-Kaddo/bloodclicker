@@ -25,15 +25,21 @@
 #define LOOK_MS 25
 #define ANSWER_MS 5000
 #define FEW_KEYS 8
-#define MODIFIER_SETS 8
+#define MODIFIER_SETS 16
 #define CODES KEY_NAME_CODES
 #define NEWS_BYTES 64
 #define LEFT_KDE 2
 #define QT_SHIFT 0x02000000u
 #define QT_CTRL 0x04000000u
 #define QT_ALT 0x08000000u
+#define QT_META 0x10000000u
 #define TAKE_THESE_KEYS_NOW 6u
 #define GLOBAL_SHORTCUTS "org.freedesktop.portal.GlobalShortcuts"
+#define PROPERTIES "org.freedesktop.DBus.Properties"
+#define KDE_LOCK "org.freedesktop.ScreenSaver"
+#define GNOME_LOCK "org.gnome.ScreenSaver"
+#define GNOME_SHELL "org.gnome.Shell"
+#define GNOME_SHELL_PATH "/org/gnome/Shell"
 #define GNOME_BACKEND "org.freedesktop.impl.portal.desktop.gnome"
 #define ACCEL "org.kde.kglobalaccel"
 #define ACCEL_PATH "/kglobalaccel"
@@ -66,6 +72,8 @@ static struct {
     bool is_deaf;
     bool is_refused;
     uint64_t lost_ns;
+    bool is_locked;
+    bool is_in_overview;
     struct key keys[CODES];
     struct chord told;
     struct chord bound;
@@ -138,7 +146,7 @@ static void tell_other_bloodclickers(struct chord chord, int down) {
 static void put_kde_action(struct packet *body, uint32_t code, uint32_t modifiers) {
     char action[32], title[96];
     name_action(action, sizeof action, code, modifiers);
-    snprintf(title, sizeof title, "Start or stop with %s%s%s%s", modifiers & SHORTCUT_CTRL ? "Ctrl+" : "", modifiers & SHORTCUT_ALT ? "Alt+" : "",
+    snprintf(title, sizeof title, "Start or stop with %s%s%s%s%s", modifiers & SHORTCUT_SUPER ? "Meta+" : "", modifiers & SHORTCUT_CTRL ? "Ctrl+" : "", modifiers & SHORTCUT_ALT ? "Alt+" : "",
              modifiers & SHORTCUT_SHIFT ? "Shift+" : "", name_of_key(code).xkb);
     size_t parts = begin_array(body, 4);
     put_text(body, "bloodclicker");
@@ -163,7 +171,7 @@ static void bind_in_kde(uint32_t code, uint32_t modifiers) {
     size_t sequences = begin_array(&body, 8);
     put_padding(&body, 8);
     size_t keys = begin_array(&body, 4);
-    put_u32(&body, name_of_key(code).qt | (modifiers & SHORTCUT_CTRL ? QT_CTRL : 0) | (modifiers & SHORTCUT_ALT ? QT_ALT : 0) | (modifiers & SHORTCUT_SHIFT ? QT_SHIFT : 0));
+    put_u32(&body, name_of_key(code).qt | (modifiers & SHORTCUT_CTRL ? QT_CTRL : 0) | (modifiers & SHORTCUT_ALT ? QT_ALT : 0) | (modifiers & SHORTCUT_SHIFT ? QT_SHIFT : 0) | (modifiers & SHORTCUT_SUPER ? QT_META : 0));
     for (int i = 0; i < 3; i++) put_u32(&body, 0);
     end_array(&body, keys, 4);
     end_array(&body, sequences, 8);
@@ -328,8 +336,41 @@ static void hear_other_bloodclickers(void) {
     if (!down) hear_press(chord, false);
 }
 
+static void note_cover(bool *cover, bool is_there) {
+    pthread_mutex_lock(&shortcuts_lock);
+    *cover = is_there;
+    pthread_mutex_unlock(&shortcuts_lock);
+}
+
+static void watch_covers(void) {
+    struct packet body = {0};
+    struct heard reply;
+    bool is_there = false;
+    bus_watch(&self.bus, "type='signal',interface='" KDE_LOCK "',member='ActiveChanged'");
+    bus_watch(&self.bus, "type='signal',interface='" GNOME_LOCK "',member='ActiveChanged'");
+    bus_watch(&self.bus, "type='signal',interface='" PROPERTIES "',path='" GNOME_SHELL_PATH "'");
+    const char *lock = self.desktop == KDE ? KDE_LOCK : GNOME_LOCK, *lock_path = self.desktop == KDE ? "/ScreenSaver" : "/org/gnome/ScreenSaver";
+    bool is_locked = bus_has(&self.bus, lock) && bus_ask(&self.bus, (struct call){lock, lock_path, lock, "GetActive", ""}, NULL, &reply, ANSWER_MS) && get_u32(&reply.body);
+    note_cover(&self.is_locked, is_locked);
+    put_text(&body, GNOME_SHELL);
+    if (bus_has(&self.bus, GNOME_SHELL) && bus_ask(&self.bus, (struct call){GNOME_SHELL, GNOME_SHELL_PATH, PROPERTIES, "GetAll", "s"}, &body, &reply, ANSWER_MS))
+        find_bool_option(reply.body, "OverviewActive", &is_there);
+    drop_packet(&body);
+    note_cover(&self.is_in_overview, is_there);
+}
+
+static void hear_cover(struct heard *heard) {
+    bool is_lock = strcmp(heard->interface, KDE_LOCK) == 0 || strcmp(heard->interface, GNOME_LOCK) == 0;
+    if (is_lock && strcmp(heard->member, "ActiveChanged") == 0) note_cover(&self.is_locked, get_u32(&heard->body));
+    if (strcmp(heard->interface, PROPERTIES) != 0 || strcmp(heard->path, GNOME_SHELL_PATH) != 0) return;
+    get_text(&heard->body);
+    bool is_there = false;
+    if (find_bool_option(heard->body, "OverviewActive", &is_there)) note_cover(&self.is_in_overview, is_there);
+}
+
 static void hear_signal(struct heard *heard) {
     if (heard->type != BUS_SIGNAL) return;
+    hear_cover(heard);
     bool is_kde = strcmp(heard->interface, "org.kde.kglobalaccel.Component") == 0;
     bool is_portal = strcmp(heard->interface, GLOBAL_SHORTCUTS) == 0;
     if (!is_kde && !is_portal) return;
@@ -396,6 +437,7 @@ static void forget_bindings(void) {
 static void listen_until_gone(void) {
     enum bus_news news = BUS_QUIET;
     self.bus.hear_meanwhile = hear_signal;
+    watch_covers();
     open_news();
     while (news != BUS_GONE && !self.bus.is_deserted && !is_closing()) {
         if (self.desktop == KDE) bind_wanted_in_kde(false);
@@ -455,7 +497,7 @@ bool shortcuts_hear_keys(void) {
 
 bool shortcuts_are_lost(void) {
     pthread_mutex_lock(&shortcuts_lock);
-    bool is_lost = self.is_running && self.lost_ns;
+    bool is_lost = self.is_running && (self.lost_ns || self.is_locked || self.is_in_overview);
     pthread_mutex_unlock(&shortcuts_lock);
     return is_lost;
 }

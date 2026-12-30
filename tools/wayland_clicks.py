@@ -33,6 +33,17 @@ from wayland_desktops import Desktop
 from wayland_wire import Connection, Person, Seen, Window
 
 KEY_LEFTCTRL, KEY_LEFTSHIFT, CTRL, SHIFT = 29, 42, 4, 1
+OTHERS_HELD = {
+    "Shift": 1,
+    "Caps Lock": 2,
+    "Ctrl": 4,
+    "Alt": 8,
+    "Num Lock": 16,
+    "Super": 64,
+    "AltGr": 128,
+    "Caps Lock, Num Lock and Super": 82,
+}
+MODES = ("resize", "odd; (l)ock, it's $HOME")
 
 
 def refuse_where_somebody_works(desktop: Desktop):
@@ -285,6 +296,92 @@ class Test:
                 seen = strokes(self.window.take())
                 self.checks.that(f"{stop.name} to {way} lets go of a held button", held and seen == pairs(LEFT, 1), seen)
 
+    def stops_after(self, name: str, change, tap=None, options: str = ""):
+        """Whether the start key stops a run in the middle of which something changed."""
+        self.window.take()
+        run = self.clicker.run(f"--cps 20 {options}")
+        going = self.until_clicking()
+        change()
+        time.sleep(0.5)
+        (tap or self.tap_start_key)()
+        said = report(run, 5)
+        self.checks.that(f"the start key stops a run {name}", going and said["end"] == "start_key", said)
+        self.window.take()
+
+    def modes(self):
+        """Modes of sway and submaps of Hyprland, which swap all shortcuts for others."""
+        desktop = self.desktop
+        for mode in MODES if desktop.kind == "sway" else MODES[:1]:
+            self.stops_after(f"after the mode {mode!r} was entered", lambda mode=mode: desktop.enter_mode(mode))
+            self.stops_after("that began in that mode and went on in the usual one", lambda: desktop.enter_mode("default"))
+            for left_in in (mode, "default"):
+                desktop.enter_mode(left_in)
+                self.checks.that(f"windows get the start key again in the mode {left_in!r}", self.is_given_back())
+
+    def changes(self):
+        """What a user or the desktop may change while a run goes on."""
+        for name, modifiers in OTHERS_HELD.items():
+            self.stops_after(f"with {name} on or held", lambda: None, lambda modifiers=modifiers: self.tap_with(modifiers))
+        self.stops_after("with a tap that is over at once", lambda: None, lambda: self.tap_start_key(0))
+        for name, change, undo in self.disturbances():
+            self.stops_after(f"after {name}", change)
+            undo()
+            time.sleep(0.5)
+            self.stops_after(f"after {name} and back", lambda: None)
+        if self.desktop.kind in ("sway", "hyprland"):
+            for name, modifiers in (("", 0), (" with Caps Lock and Num Lock on", 18)):
+                self.stops_after(
+                    f"with the back button as start key{name}",
+                    lambda: None,
+                    lambda modifiers=modifiers: self.tap_back(modifiers),
+                    "--start-key back --hold 1",
+                )
+
+    def tap_with(self, modifiers: int):
+        self.person.key(KEY_LEFTSHIFT, True, modifiers)
+        self.person.key(KEY_F6, True, modifiers)
+        time.sleep(0.06)
+        self.person.key(KEY_F6, False, modifiers)
+        self.person.key(KEY_LEFTSHIFT, False, 0)
+
+    def tap_back(self, modifiers: int):
+        self.person.key(KEY_LEFTSHIFT, True, modifiers)
+        self.person.button(BACK, True)
+        time.sleep(0.06)
+        self.person.button(BACK, False)
+        self.person.key(KEY_LEFTSHIFT, False, 0)
+
+    def lock(self):
+        self.locker = subprocess.Popen(["swaylock", "--color", "000000"], env=self.desktop.inside, stderr=subprocess.DEVNULL)
+        time.sleep(1)
+
+    def unlock(self):
+        self.locker.send_signal(signal.SIGUSR1)
+        self.locker.wait(5)
+
+    def disturbances(self):
+        tell = self.desktop.tell
+        if self.desktop.kind == "sway":
+            yield (
+                "the keyboard layout changed",
+                lambda: tell('input * xkb_layout "us,de,ru"; input * xkb_switch_layout 2'),
+                lambda: tell("input * xkb_layout us"),
+            )
+            yield "a screen was added and the old one went away", self.swap_screens, lambda: tell("output HEADLESS-1 enable")
+        else:
+            yield (
+                "the keyboard layout changed",
+                lambda: tell("eval", 'hl.config({ input = { kb_layout = "ru" } })'),
+                lambda: tell("eval", 'hl.config({ input = { kb_layout = "us" } })'),
+            )
+            yield "a screen was added", lambda: tell("output", "create", "headless", "SECOND"), lambda: tell("output", "remove", "SECOND")
+        yield "the screen was locked", self.lock, self.unlock
+        yield "the settings were read again", self.desktop.reload, lambda: None
+
+    def swap_screens(self):
+        self.desktop.tell("create_output")
+        self.desktop.tell("output HEADLESS-1 disable")
+
     def is_given_back(self) -> bool:
         """Whether a tap of the start key reaches a window."""
 
@@ -400,6 +497,8 @@ def main():
         "places",
         "start_key",
         "company",
+        "modes",
+        "changes",
         "hearing",
         "own_window",
         "stops",

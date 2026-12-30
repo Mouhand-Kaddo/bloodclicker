@@ -40,18 +40,28 @@
 #define SWAY_BINDING_EVENT 0x80000005u
 #define SWAY_TICK_EVENT 0x80000007u
 #define FEW_KEYS 8
-#define SWAY_MOD_SETS 8
+#define SWAY_MOD_SETS 32
+#define SWAY_FEW_MOD_SETS 8
 #define SWAY_LOCK_SETS 4
 #define EVERY_LOCK_SET 15u
+#define AS_START_KEY 16u
+#define MODE_BYTES 256
+#define COMMAND_BYTES 32768
+#define SHORTEST_PRESS_NS (40 * MILLISECOND)
 
-enum { SWAY_COMMAND = 0, SWAY_SUBSCRIBE = 2, SWAY_TREE = 4, SWAY_TICK = 10, SWAY_INPUTS = 100 };
-enum { WITH_CTRL = 1, WITH_ALT = 2, WITH_SHIFT = 4 };
+enum { SWAY_COMMAND = 0, SWAY_SUBSCRIBE = 2, SWAY_TREE = 4, SWAY_MODES = 8, SWAY_TICK = 10, SWAY_INPUTS = 100 };
+enum { WITH_CTRL = 1, WITH_ALT = 2, WITH_SHIFT = 4, WITH_SUPER = 8, WITH_ALTGR = 16 };
 enum desktop { UNKNOWN, HYPRLAND, SWAY };
 
 struct text {
     char *data;
     size_t size;
     size_t room;
+};
+
+struct order {
+    struct text text;
+    bool has_failed;
 };
 
 struct key {
@@ -61,7 +71,8 @@ struct key {
     bool known;
     bool down;
     bool may_be_gone;
-    unsigned bound_locks;
+    uint64_t pressed_ns;
+    unsigned bound;
 };
 
 static struct {
@@ -86,9 +97,10 @@ static struct {
     bool over_self;
     int32_t x;
     int32_t y;
-    bool has_mouse_binds;
+    bool has_watches;
     int events;
     unsigned sway_modifiers;
+    int start_code;
     uint64_t repeat_delay_ns;
     uint64_t repeat_gap_ns;
 } ears = {.events = -1};
@@ -165,16 +177,17 @@ static bool ask_hyprland(const struct text *code, struct text *reply) {
     return heard && reply->size > 0;
 }
 
-static void add_mouse_watch(struct text *code, const int *buttons, int count) {
-    add(code, "local n='bloodclicker_%d' local B=_G[n] or {binds={}} B.seen=os.time() "
+static void add_press_watch(struct text *code, const int *watched, int count) {
+    add(code, "local n='bloodclicker_%d' local B=_G[n] or {binds={},new={}} B.seen=os.time() "
               "if not _G[n] then _G[n]=B local t t=hl.timer(function() if os.time()-B.seen>5 then "
               "for _,b in pairs(B.binds) do b:remove() end if _G[n]==B then _G[n]=nil end t:set_enabled(false) end end,"
               "{timeout=5000,type='repeat'}) end ", (int)getpid());
     for (int i = 0; i < count; i++)
         add(code, "if not B.binds[%d] then "
-                  "B.binds[%d]=hl.bind('mouse:%d',function() B[%d]=true end,{non_consuming=true,ignore_mods=true,submap_universal=true}) "
-                  "B.binds[-%d]=hl.bind('mouse:%d',function() B[%d]=false end,{non_consuming=true,ignore_mods=true,submap_universal=true,release=true}) end ",
-            buttons[i], buttons[i], buttons[i], buttons[i], buttons[i], buttons[i], buttons[i]);
+                  "B.binds[%d]=hl.bind('%s:%d',function() B[%d]=true B.new[%d]=true end,{non_consuming=true,ignore_mods=true,submap_universal=true,locked=true}) "
+                  "B.binds[-%d]=hl.bind('%s:%d',function() B[%d]=false end,{non_consuming=true,ignore_mods=true,submap_universal=true,locked=true,release=true}) end ",
+            watched[i], watched[i], is_mouse(watched[i]) ? "mouse" : "code", is_mouse(watched[i]) ? watched[i] : watched[i] + X_KEY_OFFSET, watched[i], watched[i],
+            watched[i], is_mouse(watched[i]) ? "mouse" : "code", is_mouse(watched[i]) ? watched[i] : watched[i] + X_KEY_OFFSET, watched[i]);
 }
 
 static const char HYPRLAND_WINDOW_LOOK[] =
@@ -186,27 +199,29 @@ static const char HYPRLAND_WINDOW_LOOK[] =
 
 static void look_at_hyprland(void) {
     uint64_t begun = now_ns();
-    int codes[CODES], buttons[CODES], count = 0, button_count = 0;
+    int codes[CODES], watched[CODES], count = 0, watched_count = 0;
     for (int code = 0; code < CODES; code++) {
         if (!is_recent(ears.keys[code].wanted_ns, begun)) {
             ears.keys[code].known = false;
             continue;
         }
         codes[count++] = code;
-        if (is_mouse(code)) buttons[button_count++] = code;
+        if (is_mouse(code) || code == ears.start_code) watched[watched_count++] = code;
     }
     bool wants_self = is_recent(ears.self_wanted_ns, begun);
     bool wants_focus = is_recent(ears.focus_wanted_ns, begun);
-    ears.has_mouse_binds |= button_count > 0;
+    int start_code = ears.start_code;
+    ears.has_watches |= watched_count > 0;
     pthread_mutex_unlock(&ears_lock);
 
     struct text code = {0}, reply = {0};
     add(&code, "repl local s='' local p=hl.get_cursor_pos() ");
-    if (button_count > 0) add_mouse_watch(&code, buttons, button_count);
+    if (watched_count > 0) add_press_watch(&code, watched, watched_count);
     if (wants_self) add(&code, "%s", HYPRLAND_WINDOW_LOOK);
     if (wants_focus) add(&code, "local active=hl.get_active_window() ");
     for (int i = 0; i < count; i++) {
-        if (is_mouse(codes[i])) add(&code, "s=s..(B[%d] and 1 or 0) ", codes[i]);
+        if (is_mouse(codes[i])) add(&code, "s=s..((B[%d] or B.new[%d]) and 1 or 0) B.new[%d]=nil ", codes[i], codes[i], codes[i]);
+        else if (codes[i] == start_code) add(&code, "s=s..((hl.is_key_down(%d) or B.new[%d]) and 1 or 0) B.new[%d]=nil ", codes[i] + X_KEY_OFFSET, codes[i], codes[i]);
         else add(&code, "s=s..(hl.is_key_down(%d) and 1 or 0) ", codes[i] + X_KEY_OFFSET);
     }
     add(&code, "return string.format('bloodclicker %%s %%d %%d %%d %%d %%d .',s=='' and '-' or s,p and 1 or 0,p and math.floor(p.x) or 0,"
@@ -240,8 +255,8 @@ static void look_at_hyprland(void) {
 }
 
 static void leave_hyprland(void) {
-    if (!ears.has_mouse_binds) return;
-    ears.has_mouse_binds = false;
+    if (!ears.has_watches) return;
+    ears.has_watches = false;
     struct text code = {0}, reply = {0};
     add(&code, "repl local B=bloodclicker_%d if B then B.seen=0 for _,b in pairs(B.binds) do b:remove() end bloodclicker_%d=nil end",
         (int)getpid(), (int)getpid());
@@ -292,23 +307,65 @@ static bool ask_sway(uint32_t type, const char *body, struct text *reply) {
     return heard;
 }
 
-static void add_sway_binding(struct text *commands, int code, unsigned set, const char *locks, bool release, bool bind) {
-    int name = is_mouse(code) ? code : code + X_KEY_OFFSET;
-    add(commands, "%s %s--locked --inhibited %s%s%s%s%s%d", bind ? "bindcode --no-warn" : "unbindcode", is_mouse(code) ? "--whole-window " : "",
-        release ? "--release " : "", locks, set & WITH_CTRL ? "Ctrl+" : "", set & WITH_ALT ? "Mod1+" : "", set & WITH_SHIFT ? "Shift+" : "", name);
-    if (bind) add(commands, " nop bloodclicker %s %d %u", release ? "up" : "down", code, set);
-    add(commands, "; ");
+static void send_order(struct order *order) {
+    struct text reply = {0};
+    if (order->text.size > 0) order->has_failed |= !ask_sway(SWAY_COMMAND, order->text.data, &reply) || strstr(reply.data, "\"success\": false");
+    order->text.size = 0;
+    free(reply.data);
 }
 
-static void add_sway_bindings(struct text *commands, int code, unsigned lock_sets, bool bind) {
+static bool finish_order(struct order *order) {
+    send_order(order);
+    free(order->text.data);
+    return !order->has_failed;
+}
+
+static void add_sway_binding(struct order *order, const char *mode, int code, unsigned set, const char *locks, bool release, bool bind) {
+    int name = is_mouse(code) ? code : code + X_KEY_OFFSET;
+    struct text *commands = &order->text;
+    add(commands, "%s%s %s--locked --inhibited %s%s%s%s%s%s%s%d", mode, bind ? "bindcode --no-warn" : "unbindcode", is_mouse(code) ? "--whole-window " : "",
+        release ? "--release " : "", locks, set & WITH_CTRL ? "Ctrl+" : "", set & WITH_ALT ? "Mod1+" : "", set & WITH_SHIFT ? "Shift+" : "",
+        set & WITH_SUPER ? "Mod4+" : "", set & WITH_ALTGR ? "Mod5+" : "", name);
+    if (bind) add(commands, " nop bloodclicker %s %d %u", release ? "up" : "down", code, set);
+    add(commands, "; ");
+    if (commands->size > COMMAND_BYTES) send_order(order);
+}
+
+static void add_sway_bindings(struct order *order, const char *mode, int code, unsigned bound, bool bind) {
     static const char *const LOCKS[SWAY_LOCK_SETS] = {"", "Lock+", "Mod2+", "Lock+Mod2+"};
+    unsigned sets = bound & AS_START_KEY ? SWAY_MOD_SETS : SWAY_FEW_MOD_SETS;
     for (int locks = 0; locks < SWAY_LOCK_SETS; locks++) {
-        if (!(lock_sets & 1u << locks)) continue;
-        for (unsigned set = 0; set < SWAY_MOD_SETS; set++) {
-            add_sway_binding(commands, code, set, LOCKS[locks], false, bind);
-            add_sway_binding(commands, code, set, LOCKS[locks], true, bind);
+        if (!(bound & 1u << locks)) continue;
+        for (unsigned set = 0; set < sets; set++) {
+            add_sway_binding(order, mode, code, set, LOCKS[locks], false, bind);
+            add_sway_binding(order, mode, code, set, LOCKS[locks], true, bind);
         }
     }
+}
+
+static const char *read_name(const char *json, char *name, size_t size) {
+    const char *at = strchr(json, '"');
+    if (!at) return NULL;
+    size_t length = 0;
+    for (at++; *at && *at != '"'; at++) {
+        if (*at == '\\' && at[1]) at++;
+        if (length < size - 1) name[length] = *at;
+        length++;
+    }
+    name[length < size ? length : 0] = 0;
+    return *at ? at + 1 : NULL;
+}
+
+static void add_in_every_mode(struct order *order, const char *modes, int code, unsigned bound, bool bind) {
+    char name[MODE_BYTES], prefix[MODE_BYTES + 16];
+    bool has_modes = false;
+    for (const char *at = modes; at && (at = read_name(at, name, sizeof name)); has_modes = true) {
+        char quote = strchr(name, '"') ? '\'' : '"';
+        if (!*name || strchr(name, quote)) continue;
+        snprintf(prefix, sizeof prefix, "mode %c%s%c ", quote, name, quote);
+        add_sway_bindings(order, prefix, code, bound, bind);
+    }
+    if (!has_modes) add_sway_bindings(order, "", code, bound, bind);
 }
 
 static bool is_lit(const char *pattern) {
@@ -357,7 +414,7 @@ static void learn_repeat(void) {
 
 static void note_bindings(void) {
     struct notes *notes = keeper_notes();
-    for (int code = 0; code < CODES; code++) notes->bound[code] = (uint8_t)ears.keys[code].bound_locks;
+    for (int code = 0; code < CODES; code++) notes->bound[code] = (uint8_t)ears.keys[code].bound;
 }
 
 static bool sway_may_still_use(int code) {
@@ -365,13 +422,17 @@ static bool sway_may_still_use(int code) {
     return !is_mouse(code) && (key->down || now_ns() - key->up_from_ns < SURELY_UP_NS);
 }
 
+static unsigned wanted_bindings(int code, unsigned other_locks) {
+    return code == ears.start_code ? AS_START_KEY | EVERY_LOCK_SET : is_mouse(code) ? 1u : other_locks;
+}
+
 static void bind_in_sway(void) {
     uint64_t now = now_ns();
     int wanted = 0;
     for (int code = 0; code < CODES; code++) wanted += sway_can_bind(code) && is_recent(ears.keys[code].wanted_ns, now);
-    unsigned lock_sets = wanted <= FEW_KEYS ? EVERY_LOCK_SET : 0;
-    struct text commands = {0}, reply = {0};
-    bool fresh[CODES] = {0}, binds = false, unbinds = false;
+    unsigned other_locks = wanted <= FEW_KEYS ? EVERY_LOCK_SET : 0;
+    uint8_t to_bind[CODES] = {0}, to_unbind[CODES] = {0};
+    bool binds = false, unbinds = false;
     for (int code = 0; code < CODES; code++) {
         struct key *key = &ears.keys[code];
         bool recent = is_recent(key->wanted_ns, now);
@@ -381,43 +442,60 @@ static void bind_in_sway(void) {
         }
         if (sway_may_still_use(code)) continue;
         if (key->may_be_gone) {
-            key->may_be_gone = false;
-            key->bound_locks = 0;
+            key->may_be_gone = key->known = false;
+            key->bound = 0;
         }
         if (recent) {
-            if (!lock_sets && !key->bound_locks) lock_sets = 1u | lock_set_now();
-            unsigned missing = (is_mouse(code) ? 1u : lock_sets) & ~key->bound_locks;
+            if (!other_locks && !key->bound) other_locks = 1u | lock_set_now();
+            unsigned missing = wanted_bindings(code, other_locks) & ~key->bound;
             if (!missing) continue;
-            add_sway_bindings(&commands, code, missing, true);
-            key->bound_locks |= missing;
-            fresh[code] = binds = true;
-        } else if (key->bound_locks) {
-            add_sway_bindings(&commands, code, key->bound_locks, false);
-            key->bound_locks = 0;
+            to_bind[code] = (uint8_t)(missing & AS_START_KEY ? AS_START_KEY | EVERY_LOCK_SET : missing);
+            key->bound |= to_bind[code];
+            binds = true;
+        } else if (key->bound) {
+            to_unbind[code] = (uint8_t)key->bound;
+            key->bound = 0;
             key->known = key->down = false;
             unbinds = true;
         }
     }
+    if (!binds && !unbinds) return;
     if (binds) {
         keeper_begin();
         note_bindings();
     }
     pthread_mutex_unlock(&ears_lock);
     if (binds) learn_repeat();
-    if (commands.size > 0) {
-        ask_sway(SWAY_COMMAND, commands.data, &reply);
-    }
+    struct text modes = {0};
+    bool is_done = ask_sway(SWAY_MODES, "", &modes);
     if (unbinds) {
+        struct order order = {0};
         struct text tick = {0}, heard = {0};
+        for (int code = 0; code < CODES; code++)
+            if (to_unbind[code]) add_in_every_mode(&order, modes.data, code, to_unbind[code], false);
+        finish_order(&order);
         add(&tick, "bloodclicker %d", (int)getpid());
         ask_sway(SWAY_TICK, tick.data, &heard);
         free(tick.data);
         free(heard.data);
     }
-    free(commands.data);
-    free(reply.data);
+    if (binds) {
+        struct order order = {0};
+        for (int code = 0; code < CODES; code++) {
+            if (to_bind[code] & AS_START_KEY) add_in_every_mode(&order, modes.data, code, to_bind[code], true);
+            else if (to_bind[code]) add_sway_bindings(&order, "", code, to_bind[code], true);
+        }
+        is_done &= finish_order(&order);
+    }
+    free(modes.data);
     pthread_mutex_lock(&ears_lock);
-    for (int code = 0; code < CODES; code++) ears.keys[code].known |= fresh[code];
+    for (int code = 0; code < CODES; code++) {
+        if (!to_bind[code]) continue;
+        ears.keys[code].known |= is_done;
+        ears.keys[code].may_be_gone |= !is_done;
+    }
+    if (binds && is_done) ears.failing_from_ns = 0;
+    else if (binds && !ears.failing_from_ns) ears.failing_from_ns = now;
     if (unbinds) note_bindings();
 }
 
@@ -445,12 +523,12 @@ static void look_at_sway_focus(void) {
 static bool has_sway_bindings(void) {
     if (ears.desktop != SWAY) return false;
     for (int code = 0; code < CODES; code++)
-        if (ears.keys[code].bound_locks) return true;
+        if (ears.keys[code].bound) return true;
     return false;
 }
 
 static void bind_again_later(void) {
-    for (int code = 0; code < CODES; code++) ears.keys[code].may_be_gone = ears.keys[code].bound_locks != 0;
+    for (int code = 0; code < CODES; code++) ears.keys[code].may_be_gone = ears.keys[code].bound != 0;
 }
 
 static void hear_sway_change(uint32_t type, const char *event) {
@@ -470,6 +548,7 @@ static void hear_sway_event(const char *event, uint64_t now) {
     struct key *key = &ears.keys[code];
     bool repeats = key->down;
     key->down = strcmp(way, "down") == 0;
+    if (key->down && !repeats) key->pressed_ns = now;
     if (!key->down) key->up_from_ns = now;
     ears.sway_modifiers = set;
     uint64_t next = repeats ? ears.repeat_gap_ns * 3 : ears.repeat_delay_ns;
@@ -610,9 +689,16 @@ bool ears_hear_keys(void) {
 
 bool ears_are_lost(void) {
     pthread_mutex_lock(&ears_lock);
-    bool lost = ears.lost || (ears.failing_from_ns && now_ns() - ears.failing_from_ns > DEAF_AFTER_NS);
+    const struct key *start = &ears.keys[ears.start_code];
+    bool lost = ears.lost || (ears.desktop == SWAY && (start->may_be_gone || (start->bound && !start->known))) || (ears.failing_from_ns && now_ns() - ears.failing_from_ns > DEAF_AFTER_NS);
     pthread_mutex_unlock(&ears_lock);
     return lost;
+}
+
+void ears_listen_for(uint32_t code) {
+    pthread_mutex_lock(&ears_lock);
+    ears.start_code = code < CODES ? (int)code : 0;
+    pthread_mutex_unlock(&ears_lock);
 }
 
 void ears_give_back(pid_t server, const uint8_t *bound) {
@@ -623,7 +709,7 @@ void ears_give_back(pid_t server, const uint8_t *bound) {
         uint64_t surely_up_ns = now_ns() + ears.repeat_delay_ns + REPEAT_SLACK_NS;
         for (int code = 0; code < CODES; code++) {
             struct key *key = &ears.keys[code];
-            key->bound_locks = bound[code];
+            key->bound = bound[code];
             key->down = bound[code] && !is_mouse(code);
             key->down_until_ns = surely_up_ns;
         }
@@ -654,7 +740,7 @@ bool ears_is_down(uint32_t code) {
         hurry();
         wait_for(&answered, PATIENCE_NS);
     }
-    bool down = ears.running && key->down;
+    bool down = ears.running && (key->down || (key->pressed_ns && now_ns() - key->pressed_ns < SHORTEST_PRESS_NS));
     if (ears.desktop == SWAY && is_modifier((int)code)) {
         unsigned held = ears.sway_modifiers;
         down = (code == KEY_LEFTCTRL && held & WITH_CTRL) || (code == KEY_LEFTALT && held & WITH_ALT) || (code == KEY_LEFTSHIFT && held & WITH_SHIFT);

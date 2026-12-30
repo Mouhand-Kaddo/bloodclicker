@@ -67,8 +67,9 @@ KDE Plasma 6 and GNOME ask you on the first start, and remember the answer:
 If you say no, Bloodclicker does not click, and it asks again only when you start it anew. GNOME shows a sign at the top of the
 screen while Bloodclicker may click.
 
-On other Wayland desktops, run `tools/linux-access` once, then sign out and in. Read what it says first: it lets **every** app
-you run read your keyboard and click for you. `tools/linux-access --remove` takes it back, and needs the package `acl`.
+On other Wayland desktops, run `/usr/lib/bloodclicker/linux-access` once, then sign out and in. If you built Bloodclicker
+yourself, `tools/linux-access` is the same. Read what it says first: it lets **every** app you run read your keyboard and click for
+you. Add `--remove` to take it back, which needs the package `acl`. Removing Bloodclicker takes it back too.
 
 Real clicks were tested on X11, Hyprland 0.57, sway, KDE Plasma 6.8 and GNOME 51. Hyprland, KDE and GNOME
 were tested in cloud sandboxes without a real screen, KDE and GNOME with their own questions and their own answers.
@@ -83,6 +84,13 @@ were tested in cloud sandboxes without a real screen, KDE and GNOME with their o
 - On KDE and GNOME, Bloodclicker cannot tell whether its own window has the keyboard. A run that presses keys may type into it,
   so click the other window first.
 - On KDE and GNOME, a mouse button cannot be the start key, and a letter means the key that types it on a US keyboard.
+- On KDE and GNOME, the start key does not stop a run while the window in front takes all shortcuts for itself, as virtual machines,
+  remote desktops and some games do. Run `bloodclicker toggle` then, or press Ctrl+C in the terminal where the run was started.
+- On GNOME, press the start key alone: it is not heard while you hold Ctrl, Alt, Shift or Super. On KDE it is, unless KDE itself uses
+  that combination, as it does Meta+F6.
+- On KDE and GNOME, a run ends a few seconds after the screen is locked. On GNOME, opening the overview does the same.
+- On sway, a mouse button as the start key is not heard while Bloodclicker holds another button down. For long presses, use a key.
+- On Linux, after you switch to another user or a text console, a run may go on. Stop it before you switch.
 - On Linux, Ctrl+Z in the terminal pauses a run with every button up, and `fg` goes on with it. On KDE and GNOME, a run also waits, and ends after
   a few seconds, when the desktop stops passing on the start key.
 - On X11, sway, Hyprland and KDE, a small helper called `let-go-of-keys` runs next to Bloodclicker. When Bloodclicker crashes or is killed, it

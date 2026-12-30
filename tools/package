@@ -28,11 +28,12 @@ Section: utils
 Priority: optional
 Homepage: https://github.com/Mouhand-Kaddo/bloodclicker
 Depends: libc6 (>= 2.39), libwayland-client0, libxcb1, libxcb-xtest0, libxkbcommon0, libfreetype6, libharfbuzz0b, libfontconfig1
-Recommends: mesa-vulkan-drivers
+Recommends: mesa-vulkan-drivers, acl
 Description: Auto-clicker for the mouse and keyboard
  Clicks the mouse or presses a key again and again, at the pointer or at a
  list of points, from a window or from the terminal.
 CONTROL
+install -m755 "$root/packaging/prerm" "$stage/deb/DEBIAN/prerm"
 chmod -R u+rwX,go+rX,go-w "$stage/deb"
 dpkg-deb --root-owner-group --build "$stage/deb" "$root/dist/$name.deb" >/dev/null
 echo "Built dist/$name.tar.gz and dist/$name.deb"

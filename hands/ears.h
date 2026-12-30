@@ -6,6 +6,7 @@
 bool ears_open(pid_t server);
 bool ears_hear_keys(void);
 bool ears_are_lost(void);
+void ears_listen_for(uint32_t code);
 void ears_give_back(pid_t server, const uint8_t *bound);
 bool ears_know_pointer(void);
 bool ears_is_down(uint32_t code);

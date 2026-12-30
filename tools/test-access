@@ -44,8 +44,27 @@ for file in /etc/udev/rules.d/70-bloodclicker.rules /etc/modules-load.d/bloodcli
 done
 echo "ok    --remove takes it all back"
 
+is_left() {
+  [ -e /usr/bin/bloodclicker ] || [ -e /usr/lib/bloodclicker ] || [ -e /etc/udev/rules.d/70-bloodclicker.rules ] ||
+    [ -e /etc/modules-load.d/bloodclicker.conf ] || [ -e /usr/share/libinput/90-bloodclicker.quirks ] || [ "$(readable)" != 0 ]
+}
+
+try_installed() {
+  bloodclicker --version | sed "s|^|ok    $1: |"
+  /usr/lib/bloodclicker/linux-access --yes >/dev/null
+  [ "$(readable)" -gt 0 ] || fail "$1: its own linux-access must give access"
+  echo "ok    $1: its own linux-access gives access"
+}
+
 "$root/tools/install" >/dev/null
-bloodclicker --version | sed 's/^/ok    installed: /'
+try_installed "tools/install"
 "$root/tools/install" --remove >/dev/null
-if [ -e /usr/bin/bloodclicker ] || [ -e /usr/lib/bloodclicker ]; then fail "install --remove must leave nothing"; fi
-echo "ok    install --remove leaves nothing"
+if is_left; then fail "install --remove must leave nothing"; fi
+echo "ok    install --remove leaves nothing, not even the access"
+
+"$root/tools/package" >/dev/null
+sudo -n env DEBIAN_FRONTEND=noninteractive apt-get install -y -qq "$root"/dist/bloodclicker-*.deb >/dev/null
+try_installed "package"
+sudo -n apt-get remove -y -qq bloodclicker >/dev/null
+if is_left; then fail "removing the package must leave nothing"; fi
+echo "ok    removing the package leaves nothing, not even the access"

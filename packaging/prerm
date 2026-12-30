@@ -1,0 +1,5 @@
+#!/bin/sh
+set -eu
+if [ "$1" = remove ] && [ -e /etc/udev/rules.d/70-bloodclicker.rules ]; then
+  /usr/lib/bloodclicker/linux-access --remove-as-root
+fi

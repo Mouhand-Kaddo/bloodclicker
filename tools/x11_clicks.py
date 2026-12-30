@@ -235,6 +235,43 @@ def check_start_key(checks: Checks, clicker: Clicker, witness: Witness, person: 
     witness.take()
 
 
+def check_changes(checks: Checks, clicker: Clicker, witness: Witness, person: Person):
+    f6 = KEY_F6 + X_KEY_OFFSET
+
+    def stops_after(name: str, change: list[str] | None = None, held: int = 0, seconds: float = 0.1):
+        run = clicker.run("--cps 20")
+        going = eventually(lambda: len(witness.seen) > 5)
+        if change:
+            subprocess.run(change, check=True)
+            time.sleep(0.5)
+        if held:
+            person.input(KEY_PRESS, held)
+        person.input(KEY_PRESS, f6)
+        time.sleep(seconds)
+        person.input(KEY_RELEASE, f6)
+        if held:
+            person.input(KEY_RELEASE, held)
+        said = report(run, 5)
+        checks.that(f"the start key stops a run {name}", going and said["end"] == "start_key", said)
+        witness.take()
+
+    for name, code in (("Shift", 42), ("Ctrl", 29), ("Alt", 56), ("Super", 125), ("AltGr", 100), ("Caps Lock", 58), ("Num Lock", 69)):
+        stops_after(f"while {name} is held", held=code + X_KEY_OFFSET)
+    for code in (58, 69):
+        person.input(KEY_PRESS, code + X_KEY_OFFSET)
+        person.input(KEY_RELEASE, code + X_KEY_OFFSET)
+    for i in range(10):
+        stops_after(f"with a tap that is over at once ({i + 1})", seconds=0)
+    stops_after("after the keyboard layout changed", ["setxkbmap", "ru"])
+    stops_after("after the keyboard layout changed back", ["setxkbmap", "us"])
+    stops_after("after a screen was added", ["xrandr", "--setmonitor", "second", "480/120x600/150+800+100", "none"])
+    stops_after("after a screen went away", ["xrandr", "--delmonitor", "second"])
+    witness.x.core.GrabKeyboard(True, witness.window, xproto.Time.CurrentTime, xproto.GrabMode.Async, xproto.GrabMode.Async).reply()
+    stops_after("while a program like a screen lock keeps the keyboard to itself")
+    witness.x.core.UngrabKeyboard(xproto.Time.CurrentTime)
+    witness.x.flush()
+
+
 def check_stops(checks: Checks, clicker: Clicker, witness: Witness, person: Person):
     for name, end, place, option in (
         ("the corner", "corner", (2, 797), "--corner-stop 30"),
@@ -486,6 +523,7 @@ def main():
         check_clicks(checks, clicker, witness, person)
         check_places(checks, clicker, witness, person)
         check_start_key(checks, clicker, witness, person)
+        check_changes(checks, clicker, witness, person)
         check_stops(checks, clicker, witness, person)
         check_own_window(checks, clicker, witness, person)
         check_left_handed(checks, clicker, witness, person)

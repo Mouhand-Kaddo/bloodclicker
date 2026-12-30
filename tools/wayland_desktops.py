@@ -17,11 +17,14 @@ hl.config({ misc = { disable_hyprland_logo = true, disable_splash_rendering = tr
             general = { border_size = 0, gaps_in = 0, gaps_out = 0 }, decoration = { rounding = 0 },
             ecosystem = { no_update_news = true, no_donation_nag = true }, xwayland = { enabled = false } })
 hl.monitor({ output = "", mode = "1280x800", position = "0x0", scale = 1 })
+hl.define_submap("resize", function() hl.bind("escape", hl.dsp.submap("reset")) end)
 """
 SWAY_CONFIG = """
 output * resolution 1280x800 position 0 0
 default_border none
 xwayland disable
+mode "resize" bindsym Escape mode default
+mode "odd; (l)ock, it's $HOME" bindsym Escape mode default
 """
 
 
@@ -81,6 +84,18 @@ class Desktop:
         focus = f'hl.dsp.focus({{ window = "pid:{pid}" }})'
         command = ["hyprctl", "dispatch", focus] if self.kind == "hyprland" else ["swaymsg", f"[pid={pid}] focus"]
         subprocess.run(command, env=self.inside, capture_output=True, timeout=10)
+
+    def tell(self, *words: str):
+        command = ["hyprctl", *words] if self.kind == "hyprland" else ["swaymsg", "--", *words]
+        said = subprocess.run(command, env=self.inside, capture_output=True, text=True, timeout=10)
+        if said.returncode or "error" in said.stdout.lower():
+            print(f"note  {' '.join(command)}: {said.stdout.strip()} {said.stderr.strip()}")
+
+    def enter_mode(self, name: str):
+        if self.kind == "hyprland":
+            self.tell("dispatch", f'hl.dsp.submap("{"reset" if name == "default" else name}")')
+        else:
+            self.tell("mode", f'"{name}"')
 
     def reload(self):
         command = ["hyprctl", "reload"] if self.kind == "hyprland" else ["swaymsg", "reload"]

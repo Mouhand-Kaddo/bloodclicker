@@ -39,6 +39,12 @@
 #define X_FORWARD_BUTTON 9
 #define X_QUERY_DEVICE_POINTER 40
 #define X_MAIN_POINTER 2
+#define X_SELECT_EVENTS 46
+#define X_QUERY_INPUT_VERSION 47
+#define X_GENERIC_EVENT 35
+#define X_RAW_KEY_PRESS 13
+#define X_RAW_BUTTON_PRESS 15
+#define X_ALL_MAIN_DEVICES 1
 #define FIRST_BUTTON BTN_LEFT
 #define LAST_BUTTON BTN_EXTRA
 #define X_QUERY_RANDR 0
@@ -49,6 +55,7 @@
 #define TEND_NS 100000000ull
 #define FOCUS_AGE_NS 2000000ull
 #define STATE_AGE_NS 1000000ull
+#define SHORTEST_PRESS_NS 40000000ull
 #define DEVICE_READY_NS 300000000l
 #define LISTENER_PATIENCE_NS 5000000000ull
 #define LISTENER_LOOK_NS 20000000l
@@ -56,8 +63,10 @@
 struct device {
     bool open;
     bool keyboard;
+    bool is_behind;
     int fd;
     struct timespec judged;
+    uint8_t held[KEY_BYTES];
 };
 
 static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
@@ -98,6 +107,8 @@ static struct {
     uint64_t focus_ns;
     bool has_focus;
     uint8_t keys[KEY_BYTES];
+    uint64_t seen_ns[CODES];
+    bool pressed_by_us[CODES];
     struct notes *notes;
     int nudges;
     struct timespec nudged;
@@ -189,10 +200,67 @@ static void read_button_meanings(void) {
     free(mapping);
 }
 
+static void note_press(uint32_t code, uint64_t at_ns) {
+    if (code < CODES && !self.pressed_by_us[code]) self.seen_ns[code] = at_ns;
+}
+
+static uint32_t code_of_x_button(uint32_t button) {
+    switch (button <= (uint32_t)self.button_count && button ? self.button_meanings[button - 1] : 0) {
+        case XCB_BUTTON_INDEX_1: return BTN_LEFT;
+        case XCB_BUTTON_INDEX_2: return BTN_MIDDLE;
+        case XCB_BUTTON_INDEX_3: return BTN_RIGHT;
+        case X_BACK_BUTTON: return BTN_SIDE;
+        case X_FORWARD_BUTTON: return BTN_EXTRA;
+        default: return CODES;
+    }
+}
+
+static void note_x_press(const xcb_ge_generic_event_t *event) {
+    struct {
+        uint8_t type;
+        uint8_t extension;
+        uint16_t sequence;
+        uint32_t length;
+        uint16_t kind;
+        uint16_t device;
+        uint32_t time;
+        uint32_t detail;
+    } raw;
+    memcpy(&raw, event, sizeof raw);
+    if (raw.kind == X_RAW_KEY_PRESS) note_press(raw.detail - X_KEY_OFFSET, now_ns());
+    if (raw.kind == X_RAW_BUTTON_PRESS) note_press(code_of_x_button(raw.detail), now_ns());
+}
+
+static void watch_x_presses(void) {
+    static const xcb_protocol_request_t ask_version = {.count = 2, .ext = &xinput, .opcode = X_QUERY_INPUT_VERSION};
+    static const xcb_protocol_request_t select = {.count = 2, .ext = &xinput, .opcode = X_SELECT_EVENTS, .isvoid = 1};
+    struct {
+        uint32_t header;
+        uint16_t major;
+        uint16_t minor;
+    } version = {.major = 2, .minor = 2};
+    struct iovec parts[4] = {[2] = {.iov_base = &version, .iov_len = sizeof version}};
+    void *reply = xcb_wait_for_reply(self.x, xcb_send_request(self.x, XCB_REQUEST_CHECKED, parts + 2, &ask_version), NULL);
+    if (!reply) return;
+    free(reply);
+    struct {
+        uint32_t header;
+        uint32_t window;
+        uint16_t mask_count;
+        uint16_t unused;
+        uint16_t device;
+        uint16_t mask_words;
+        uint32_t mask;
+    } wanted = {.window = self.root, .mask_count = 1, .device = X_ALL_MAIN_DEVICES, .mask_words = 1, .mask = 1u << X_RAW_KEY_PRESS | 1u << X_RAW_BUTTON_PRESS};
+    struct iovec asked[4] = {[2] = {.iov_base = &wanted, .iov_len = sizeof wanted}};
+    xcb_send_request(self.x, 0, asked + 2, &select);
+}
+
 static void read_x_events(void) {
     bool buttons_changed = false;
     for (xcb_generic_event_t *event; (event = xcb_poll_for_event(self.x)); free(event)) {
         bool mapping = (event->response_type & 0x7f) == XCB_MAPPING_NOTIFY;
+        if (event->response_type == X_GENERIC_EVENT) note_x_press((const xcb_ge_generic_event_t *)event);
         if (mapping && ((xcb_mapping_notify_event_t *)event)->request == XCB_MAPPING_POINTER) buttons_changed = true;
     }
     if (buttons_changed) read_button_meanings();
@@ -284,6 +352,7 @@ static void open_x(void) {
     free(atom);
     read_button_meanings();
     self.knows_monitors = has_monitors();
+    if (self.knows_side_buttons) watch_x_presses();
 }
 
 static void measure_desktop(void) {
@@ -395,6 +464,7 @@ static bool hold(uint32_t code) {
     if (code >= CODES) return false;
     if (self.xtest || wayland_clicks()) keeper_begin();
     self.notes->held[code] = self.xtest ? x_detail(code) : 1;
+    self.pressed_by_us[code] = true;
     if (press(code, true)) return true;
     self.notes->held[code] = 0;
     return false;
@@ -521,8 +591,9 @@ static void judge_device(int folder, const char *name, struct device *device) {
     ioctl(fd, EVIOCGNAME(sizeof title - 1), title);
     bool presses = strcmp(title, DEVICE_NAME) != 0 && ioctl(fd, EVIOCGBIT(EV_KEY, sizeof kinds), kinds) > 0;
     bool useful = false;
+    ioctl(fd, EVIOCSCLOCKID, &(int){CLOCK_MONOTONIC});
     for (unsigned code = KEY_ESC; presses && code <= LAST_BUTTON; code++) useful |= (code < BTN_MISC || is_button(code)) && has_bit(kinds, code);
-    if (useful) *device = (struct device){.open = true, .keyboard = has_bit(kinds, KEY_A), .fd = fd, .judged = device->judged};
+    if (useful) *device = (struct device){.open = true, .is_behind = true, .keyboard = has_bit(kinds, KEY_A), .fd = fd, .judged = device->judged};
     else close(fd);
 }
 
@@ -543,6 +614,27 @@ static void scan_devices(void) {
     closedir(folder);
 }
 
+static bool read_device(struct device *device) {
+    struct input_event events[32];
+    ssize_t size;
+    while ((size = read(device->fd, events, sizeof events)) > 0) {
+        for (size_t at = 0; at < (size_t)size / sizeof *events; at++) {
+            const struct input_event *event = &events[at];
+            if (event->type == EV_SYN && event->code == SYN_DROPPED) device->is_behind = true;
+            if (event->type != EV_KEY || event->code >= CODES) continue;
+            uint8_t bit = (uint8_t)(1 << event->code % 8);
+            if (event->value) device->held[event->code / 8] |= bit;
+            else device->held[event->code / 8] &= (uint8_t)~bit;
+            if (event->value == 1) note_press(event->code, (uint64_t)event->input_event_sec * 1000000000ull + (uint64_t)event->input_event_usec * 1000ull);
+        }
+    }
+    if (size == 0 || (errno != EAGAIN && errno != EINTR)) return false;
+    if (!device->is_behind) return true;
+    memset(device->held, 0, sizeof device->held);
+    device->is_behind = false;
+    return ioctl(device->fd, EVIOCGKEY(sizeof device->held), device->held) >= 0;
+}
+
 static void read_devices(uint64_t now) {
     if (self.scanned_ns == 0 || now - self.scanned_ns > RESCAN_NS) {
         scan_devices();
@@ -551,13 +643,12 @@ static void read_devices(uint64_t now) {
     for (int i = 0; i < self.device_end; i++) {
         struct device *device = &self.devices[i];
         if (!device->open) continue;
-        uint8_t held[KEY_BYTES] = {0};
-        if (ioctl(device->fd, EVIOCGKEY(sizeof held), held) < 0) {
+        if (!read_device(device)) {
             close(device->fd);
             *device = (struct device){0};
             continue;
         }
-        for (size_t at = 0; at < KEY_BYTES; at++) self.keys[at] |= held[at];
+        for (size_t at = 0; at < KEY_BYTES; at++) self.keys[at] |= device->held[at];
     }
 }
 
@@ -743,12 +834,15 @@ int32_t bloodclicker_is_down(uint32_t code) {
         wayland_tend();
     }
     if (now - self.state_ns > STATE_AGE_NS) {
+        bool has_looked_away = now - self.state_ns > SHORTEST_PRESS_NS;
         self.state_ns = now;
         memset(self.keys, 0, sizeof self.keys);
         if (on_x11()) read_x();
+        if (has_looked_away) memset(self.seen_ns, 0, sizeof self.seen_ns);
         read_devices(now);
     }
-    bool down = has_bit(self.keys, code) || (self.wayland && (ears_is_down(code) || shortcuts_is_down(code)));
+    bool was_just_pressed = code < CODES && self.seen_ns[code] && now < self.seen_ns[code] + SHORTEST_PRESS_NS;
+    bool down = was_just_pressed || has_bit(self.keys, code) || (self.wayland && (ears_is_down(code) || shortcuts_is_down(code)));
     pthread_mutex_unlock(&lock);
     return down;
 }
@@ -765,6 +859,7 @@ int32_t bloodclicker_screens(int32_t *numbers, size_t room) {
 }
 
 void bloodclicker_listen_for(uint32_t code, uint32_t modifiers) {
+    ears_listen_for(code);
     shortcuts_listen_for(code, modifiers);
 }
 
