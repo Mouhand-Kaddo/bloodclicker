@@ -68,3 +68,18 @@ try_installed "package"
 sudo -n apt-get remove -y -qq bloodclicker >/dev/null
 if is_left; then fail "removing the package must leave nothing"; fi
 echo "ok    removing the package leaves nothing, not even the access"
+
+sudo -n env DEBIAN_FRONTEND=noninteractive apt-get install -y -qq "$root"/dist/bloodclicker-*.deb >/dev/null
+/usr/lib/bloodclicker/linux-access --yes >/dev/null
+sudo -n mv "$hidden" "$hidden.hidden"
+status=0
+said=$(sudo -n apt-get remove -y -qq bloodclicker 2>&1) || status=$?
+sudo -n mv "$hidden.hidden" "$hidden"
+case "$status:$said" in
+  0:*"Restart it now"*) ;;
+  *) fail "without setfacl the package must still go, and say what is left: $said" ;;
+esac
+for file in /usr/lib/bloodclicker /etc/udev/rules.d/70-bloodclicker.rules /etc/modules-load.d/bloodclicker.conf /usr/share/libinput/90-bloodclicker.quirks; do
+  [ ! -e "$file" ] || fail "$file must be gone with the package"
+done
+echo "ok    the package can be removed without setfacl, and says what to do"

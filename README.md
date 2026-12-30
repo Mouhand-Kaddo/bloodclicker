@@ -46,7 +46,7 @@ This needs an x86-64 computer with glibc 2.39 or newer, such as Ubuntu 24.04. Fr
 [Releases](https://github.com/Mouhand-Kaddo/bloodclicker/releases/latest), get one of these:
 
 - **Ubuntu and Debian:** the `.deb`. Install it with `sudo apt install ./bloodclicker-*.deb`.
-- **Others:** the `.tar.gz`. Unpack it and run `tools/install` in it.
+- **Others:** the `.tar.gz`. Unpack it and run `tools/install` in it. `tools/install --remove` removes it again.
 
 To build it yourself instead: `tools/setup-ubuntu` installs the packages it needs on Ubuntu.
 
@@ -74,6 +74,24 @@ you. Add `--remove` to take it back, which needs the package `acl`. Removing Blo
 Real clicks were tested on X11, Hyprland 0.57, sway, KDE Plasma 6.8 and GNOME 51. Hyprland, KDE and GNOME
 were tested in cloud sandboxes without a real screen, KDE and GNOME with their own questions and their own answers.
 
+### When the start key is not heard
+
+The start key works on X11, sway 1.9 and newer, Hyprland 0.57, KDE Plasma 6, and GNOME 48 and newer. It does not work on
+**GNOME 46, which Ubuntu 24.04 has**, nor on Hyprland 0.53.3, which Ubuntu 26.04 has. Bloodclicker says so when it starts. Let the
+desktop pass the key on instead. On GNOME:
+
+1. Open Settings, then Keyboard, then View and Customize Shortcuts, then Custom Shortcuts.
+2. Press Add Shortcut, or the plus sign.
+3. Type `Bloodclicker` as the name and `bloodclicker toggle` as the command.
+4. Press Set Shortcut, then F6, then Add.
+
+Now F6 starts and stops the open Bloodclicker, and stops a run from the terminal. On Hyprland 0.53, add this line to
+`hyprland.conf`: `bind = , F6, exec, bloodclicker toggle`
+
+If KDE or GNOME already uses the start key for something else, Bloodclicker says so and does not click. Choose another start key
+then. It does the same when you gave it another key in the settings of GNOME. The shortcuts of GNOME extensions it cannot see, so
+try a new start key once before you rely on it.
+
 ## Good to know
 
 - Windows ignores clicks on programs that run as administrator, unless Bloodclicker does too. While such a program is in front, Windows
@@ -88,6 +106,10 @@ were tested in cloud sandboxes without a real screen, KDE and GNOME with their o
   remote desktops and some games do. Run `bloodclicker toggle` then, or press Ctrl+C in the terminal where the run was started.
 - On GNOME, press the start key alone: it is not heard while you hold Ctrl, Alt, Shift or Super. On KDE it is, unless KDE itself uses
   that combination, as it does Meta+F6.
+- On GNOME, the start key is not heard while one of GNOME's own menus is open, such as the calendar or the Alt+F2 box. Close it with Esc,
+  then press the start key.
+- On sway, your own shortcut on the start key waits while Bloodclicker is open, and works again afterwards. The exception is a shortcut
+  you made with `--input-device`: it wins, so choose another start key.
 - On KDE and GNOME, a run ends a few seconds after the screen is locked. On GNOME, opening the overview does the same.
 - On sway, a mouse button as the start key is not heard while Bloodclicker holds another button down. For long presses, use a key.
 - On Linux, after you switch to another user or a text console, a run may go on. Stop it before you switch.

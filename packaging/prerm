@@ -1,5 +1,9 @@
 #!/bin/sh
 set -eu
 if [ "$1" = remove ] && [ -e /etc/udev/rules.d/70-bloodclicker.rules ]; then
-  /usr/lib/bloodclicker/linux-access --remove-as-root
+  /usr/lib/bloodclicker/linux-access --remove-as-root || {
+    rm -f /etc/udev/rules.d/70-bloodclicker.rules /etc/modules-load.d/bloodclicker.conf /usr/share/libinput/90-bloodclicker.quirks
+    udevadm control --reload || true
+    echo "bloodclicker: apps can read the keyboard until you restart the computer. Restart it now." >&2
+  }
 fi

@@ -1,7 +1,7 @@
 namespace app
 
 /// The states `--headless-render` can draw.
-pub const SCENES: [str; 27] = ["still", "beating", "slow", "countdown", "waiting", "held", "waits", "route", "ended", "refused", "sure", "listening", "wrong", "wrong-run", "bad-wait", "long-key", "slow-end", "fastest", "moving", "replacing", "focus", "typing", "many", "key", "no-points", "wayland", "hostile"]
+pub const SCENES: [str; 28] = ["still", "beating", "slow", "countdown", "waiting", "held", "waits", "route", "ended", "refused", "sure", "listening", "wrong", "wrong-run", "bad-wait", "long-key", "slow-end", "fastest", "moving", "replacing", "focus", "typing", "many", "key", "no-points", "wayland", "taken", "hostile"]
 
 priv fn hostile_name() -> str {
     let name = "<script>alert(1)</script>\u{1FA78}\u{202e}صورة-النظام"
@@ -139,6 +139,7 @@ pub fn scene(name: str) -> Option<State> {
             update(mut still, .FollowRoute(true))
             .Some(State { powers: hands.Powers { clicks: true, hears_keys: false, knows_pointer: false, moves_pointer: true, is_wayland: true }, ..still })
         }
+        "taken" => .Some(State { powers: hands.Powers { clicks: false, hears_keys: true, knows_pointer: false, moves_pointer: true, is_wayland: true, start_key: .Taken, was_refused: true, hears_any_key: false }, ..still })
         "hostile" => {
             let bad = [click.Profile { name: if i == 0 { hostile_name() } else { ["\u{202e}\u{200f}\u{0007}", "ذاكرة فلاش عربية", "闪存盘 高速版", "WWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWW"][i % 4].clone() }, amount: 0.000001, unit: .PerDay } for i in 0..12]
             let route: Vec<click.Step> = [click.Step { x: std.i32.MIN, y: std.i32.MAX, key: click.Key { code: 65535 }, wait_ms: std.u64.MAX } for _ in 0..200]

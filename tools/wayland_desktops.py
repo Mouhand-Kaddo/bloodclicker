@@ -25,6 +25,7 @@ default_border none
 xwayland disable
 mode "resize" bindsym Escape mode default
 mode "odd; (l)ock, it's $HOME" bindsym Escape mode default
+mode "it's "'"'"quoted" bindsym Escape mode default
 """
 
 
@@ -95,7 +96,7 @@ class Desktop:
         if self.kind == "hyprland":
             self.tell("dispatch", f'hl.dsp.submap("{"reset" if name == "default" else name}")')
         else:
-            self.tell("mode", f'"{name}"')
+            self.tell("mode", '"' + name.replace('"', """"'"'\"""") + '"')
 
     def reload(self):
         command = ["hyprctl", "reload"] if self.kind == "hyprland" else ["swaymsg", "reload"]

@@ -26,7 +26,8 @@ from wayland_desktops import Desktop
 from wayland_wire import Window
 
 KEY_ESC, KEY_ENTER, KEY_LEFTALT, KEY_LEFTCTRL, KEY_LEFTSHIFT = 1, 28, 56, 29, 42
-KEY_S, KEY_A, KEY_I, KEY_F7 = 31, 30, 23, 65
+KEY_S, KEY_A, KEY_I, KEY_F7, KEY_F1 = 31, 30, 23, 65, 59
+MEDIA_KEYS = "org.gnome.settings-daemon.plugins.media-keys"
 KEYS_HELD = {"Shift": 42, "Ctrl": 29, "Alt": 56, "Super": 125, "AltGr": 100}
 KEYS_THAT_LOCK = {"Caps Lock": 58, "Num Lock": 69}
 ROOT = Path(__file__).resolve().parent.parent
@@ -94,8 +95,10 @@ class AskedClicker(Clicker):
             self.key = key
             self.on_new_key()
 
-    def run(self, options: str) -> subprocess.Popen:
+    def run(self, options: str, asks: bool = True) -> subprocess.Popen:
         process = super().run(options)
+        if not asks:
+            return process
         words = options.split()
         self.uses(words[words.index("--start-key") + 1] if "--start-key" in words else "f6")
         return process
@@ -233,6 +236,92 @@ class PortalTest(Test):
         screen.Lock(dbus_interface="org.freedesktop.ScreenSaver")
         said = report(run, 15)
         self.checks.that("a run ends by itself on a KDE that is really locked", going and said["end"] == "refused", said)
+
+    def clashes(self):
+        """The desktop uses the start key itself. Nothing may be clicked with a start key that is known to be dead."""
+        self.is_refused("a mouse button as start key", "--start-key back", "Choose another one")
+        if self.desktop.kind == "kde":
+            self.is_refused("a start key that KDE uses", "--start-key ctrl+f1", "already uses")
+            self.stops_after("which KDE uses only together with Ctrl", lambda: None, lambda: self.person.tap(KEY_F1), "--start-key f1")
+            self.ends_when_taken(self.take_from_bloodclicker)
+            self.is_refused("a start key that was given to something else", "", "already uses")
+            self.give_back()
+            self.stops_after("which was given back to it", lambda: None)
+            return
+        minimize = ("org.gnome.desktop.wm.keybindings", "minimize")
+        self.set_setting(*minimize, "['<Super>h', 'F6']")
+        self.is_refused("a start key that GNOME uses", "", "already uses")
+        self.set_setting(*minimize, "['<Super>F6']")
+        self.stops_after("which GNOME uses only together with Super", lambda: None)
+        self.ends_when_taken(lambda: self.set_setting(*minimize, "['F6']"))
+        self.set_setting(*minimize, "['<Super>h']")
+        self.stops_after("which GNOME uses no more", lambda: None)
+        self.use_custom_shortcut("gnome-calculator")
+        self.is_refused("a start key with a custom shortcut on it", "", "already uses")
+        self.use_custom_shortcut("bloodclicker toggle")
+        run = self.clicker.run("--cps 20 --clicks 5")
+        said = report(run, 8)
+        self.checks.that("a custom shortcut for bloodclicker toggle is no clash", said["end"] == "clicks", said)
+        self.set_setting(MEDIA_KEYS, "custom-keybindings", "[]")
+        self.give_bloodclicker("F10")
+        self.is_refused("a start key that was changed in the settings of GNOME", "", "Choose another one")
+        self.give_bloodclicker("F6")
+        self.stops_after("which was changed back", lambda: None)
+        self.window.take()
+        run = self.clicker.run("--start-key f9 --cps 20 --clicks 5", asks=False)
+        asked = self.is_asked()
+        self.person.tap(KEY_ESC)
+        complaint = run.stderr.read()
+        self.is_back()
+        self.checks.that("a no to the start key clicks nothing", asked and "did not let" in complaint, complaint)
+        clicks = [s for s in self.window.take() if s.kind == "button"]
+        self.checks.that("and nothing arrived", not clicks, clicks)
+
+    def is_refused(self, name: str, options: str, words: str):
+        self.window.take()
+        run = self.clicker.run(f"--cps 20 {options}", asks=False)
+        said = report(run, 8)
+        complaint = run.stderr.read()
+        told = said["end"] == "refused" and words in complaint
+        self.checks.that(f"{name} is refused before the first click", told and not self.window.take(), (said, complaint))
+
+    def ends_when_taken(self, take: Callable[[], None]):
+        run = self.clicker.run("--cps 20")
+        going = self.until_clicking()
+        take()
+        said = report(run, 8)
+        complaint = run.stderr.read()
+        told = said["end"] == "refused" and "already uses" in complaint
+        self.checks.that("a run ends when the desktop gets the start key for itself", going and told, (said, complaint))
+
+    def take_from_bloodclicker(self):
+        """What the settings of KDE do when somebody gives a key of Bloodclicker to something else."""
+        name = "org.kde.kglobalaccel"
+        keys = dbus.Interface(self.person.bus.get_object(name, "/kglobalaccel", introspect=False), "org.kde.KGlobalAccel")
+        f6 = dbus.Array([dbus.Struct([dbus.Array([0x01000035, 0, 0, 0], signature="i")])], signature="(ai)")
+        none = dbus.Array([], signature="(ai)")
+        other = ["somebody", "other", "Somebody", "Other"]
+        keys.setForeignShortcutKeys(["bloodclicker", "start-0-64", "Bloodclicker", ""], none, signature="asa(ai)")
+        keys.doRegister(other, signature="as")
+        keys.setShortcutKeys(other, f6, dbus.UInt32(6), signature="asa(ai)u")
+        self.give_back = lambda: keys.unRegister(other, signature="as")
+
+    def give_bloodclicker(self, key: str):
+        schema = "org.gnome.settings-daemon.global-shortcuts.application"
+        value = f"[('start-0-64', {{'shortcuts': <['{key}']>, 'description': <'Start or stop clicking'>}})]"
+        self.set_setting(f"{schema}:/org/gnome/settings-daemon/global-shortcuts/bloodclicker/", "shortcuts", value)
+
+    def use_custom_shortcut(self, command: str):
+        path = "/org/gnome/settings-daemon/plugins/media-keys/custom-keybindings/custom0/"
+        custom = f"{MEDIA_KEYS}.custom-keybinding:{path}"
+        self.set_setting(custom, "name", "Mine")
+        self.set_setting(custom, "command", command)
+        self.set_setting(custom, "binding", "F6")
+        self.set_setting(MEDIA_KEYS, "custom-keybindings", f"['{path}']")
+
+    def set_setting(self, schema: str, key: str, value: str):
+        self.ask_shell("gsettings", "set", schema, key, value)
+        time.sleep(0.3)
 
     def tap_at_once(self):
         self.person.key(KEY_F6, True)
@@ -427,7 +516,18 @@ class PortalTest(Test):
 def main():
     gc.disable()
     kind, program, driver = sys.argv[1:4]
-    parts = sys.argv[4:] or ["clicks", "places", "start_key", "early_tap", "changes", "two_at_once", "killed", "leaving", "paused"]
+    parts = sys.argv[4:] or [
+        "clicks",
+        "places",
+        "start_key",
+        "early_tap",
+        "changes",
+        "clashes",
+        "two_at_once",
+        "killed",
+        "leaving",
+        "paused",
+    ]
     parts += [] if sys.argv[4:] else ["speed", "portal_restarted", "portal_gone", "desktop_gone"]
     signal.signal(signal.SIGINT, signal.default_int_handler)
     checks = visit(kind, program, driver, parts)

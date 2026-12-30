@@ -721,14 +721,21 @@ static void open_ears(void) {
 static void get_permission(bool anew) {
     if (!needs_permission() || (permission_is_given() && shortcuts_are_answered()) || !permission_is_possible()) return;
     pthread_mutex_unlock(&lock);
-    if (shortcuts_wait_for_answer()) permission_ask(anew);
+    if (shortcuts_wait_for_answer() && shortcuts_start_key() == KEY_IS_HEARD) permission_ask(anew);
     if (permission_is_given()) shortcuts_wait_for_answer();
     pthread_mutex_lock(&lock);
+}
+
+static enum start_key judge_start_key(void) {
+    if (!self.wayland || hears_a_keyboard()) return KEY_IS_HEARD;
+    if (ears_hear_keys()) return ears_can_hear_start_key() ? KEY_IS_HEARD : KEY_IS_UNHEARD;
+    return shortcuts_start_key();
 }
 
 static bool lost_its_ears(void) { return self.wayland && (ears_are_lost() || shortcuts_are_lost()) && !hears_a_keyboard(); }
 
 static bool can_be_stopped(void) {
+    if (judge_start_key() != KEY_IS_HEARD) return false;
     if (!lost_its_ears()) return true;
     uint64_t begun = now_ns();
     patience_begin();
@@ -748,6 +755,7 @@ uint32_t bloodclicker_powers(void) {
     make_devices();
     scan_devices();
     open_ears();
+    shortcuts_look_at_start_key();
     bool may_ask = needs_permission() && permission_is_possible();
     bool x11 = on_x11() && !xcb_connection_has_error(self.x);
     uint32_t powers = 0;
@@ -759,6 +767,8 @@ uint32_t bloodclicker_powers(void) {
     if (x11 || wayland_clicks() || self.pointer >= 0 || may_ask) powers |= BLOODCLICKER_MOVES_POINTER;
     if (self.wayland) powers |= BLOODCLICKER_IS_WAYLAND;
     if (needs_permission() && permission_was_refused()) powers |= BLOODCLICKER_WAS_REFUSED;
+    static const uint32_t VERDICTS[] = {[KEY_IS_TAKEN] = BLOODCLICKER_KEY_IS_TAKEN, [KEY_IS_UNHEARD] = BLOODCLICKER_KEY_IS_UNHEARD, [KEY_IS_DENIED] = BLOODCLICKER_KEY_IS_DENIED};
+    powers |= VERDICTS[judge_start_key()];
     pthread_mutex_unlock(&lock);
     return powers;
 }
@@ -766,7 +776,7 @@ uint32_t bloodclicker_powers(void) {
 void bloodclicker_get_ready(void) {
     pthread_mutex_lock(&lock);
     get_ready();
-    shortcuts_accept_refusal();
+    shortcuts_look_again();
     get_permission(true);
     pthread_mutex_unlock(&lock);
 }
@@ -776,6 +786,7 @@ int32_t bloodclicker_send(uint32_t code, uint32_t down) {
     get_ready();
     bool may_press = down && can_be_stopped();
     if (may_press) get_permission(false);
+    may_press = may_press && judge_start_key() == KEY_IS_HEARD;
     bool sent = !self.leaving && (down ? may_press && hold(code) : release(code));
     pthread_mutex_unlock(&lock);
     return sent;

@@ -65,7 +65,9 @@ void put_u32_option(struct packet *packet, const char *name, uint32_t value);
 void drop_packet(struct packet *packet);
 
 uint32_t get_u32(struct reader *reader);
+void get_padding(struct reader *reader, size_t alignment);
 const char *get_text(struct reader *reader);
+bool find_list_option(struct reader options, const char *name, struct reader *list);
 bool find_text_option(struct reader options, const char *name, char *value, size_t size);
 bool find_bool_option(struct reader options, const char *name, bool *value);
 bool find_u32_option(struct reader options, const char *name, uint32_t *value);

@@ -107,13 +107,13 @@ static const uint8_t *take(struct reader *reader, size_t size) {
     return data;
 }
 
-static void align(struct reader *reader, size_t alignment) {
+void get_padding(struct reader *reader, size_t alignment) {
     take(reader, (alignment - reader->at % alignment) % alignment);
 }
 
 uint32_t get_u32(struct reader *reader) {
     uint32_t value = 0;
-    align(reader, sizeof value);
+    get_padding(reader, sizeof value);
     const uint8_t *data = take(reader, sizeof value);
     if (data) memcpy(&value, data, sizeof value);
     return value;
@@ -159,7 +159,7 @@ static void skip_value(struct reader *reader, const char *type, int depth) {
         reader->is_broken = true;
         return;
     }
-    align(reader, alignment_of(*type));
+    get_padding(reader, alignment_of(*type));
     switch (*type) {
         case 'y': take(reader, 1); break;
         case 'n': case 'q': take(reader, 2); break;
@@ -170,7 +170,7 @@ static void skip_value(struct reader *reader, const char *type, int depth) {
         case 'v': skip_value(reader, get_signature(reader), depth + 1); break;
         case 'a': {
             uint32_t size = get_u32(reader);
-            align(reader, alignment_of(type[1]));
+            get_padding(reader, alignment_of(type[1]));
             take(reader, size);
             break;
         }
@@ -184,17 +184,23 @@ static void skip_value(struct reader *reader, const char *type, int depth) {
 
 static bool find_option(struct reader *options, const char *name, char type) {
     uint32_t size = get_u32(options);
-    align(options, 8);
+    get_padding(options, 8);
     size_t end = options->at + size;
     while (!options->is_broken && options->at < end) {
-        align(options, 8);
+        get_padding(options, 8);
         const char *found = get_text(options);
         const char *signature = get_signature(options);
         if (options->is_broken) return false;
-        if (strcmp(found, name) == 0) return (signature[0] == type || (type == 's' && signature[0] == 'o')) && !signature[1];
+        if (strcmp(found, name) == 0) return (type == 'a' && signature[0] == 'a') || ((signature[0] == type || (type == 's' && signature[0] == 'o')) && !signature[1]);
         skip_value(options, signature, 0);
     }
     return false;
+}
+
+bool find_list_option(struct reader options, const char *name, struct reader *list) {
+    if (!find_option(&options, name, 'a')) return false;
+    *list = options;
+    return true;
 }
 
 bool find_text_option(struct reader options, const char *name, char *value, size_t size) {
@@ -365,7 +371,7 @@ static bool read_message(struct bus *bus, struct heard *heard) {
     *heard = (struct heard){.type = data[1], .path = "", .interface = "", .member = "", .sender = "", .body = {.data = data + body_at, .size = body_size}};
     struct reader fields = {.data = data, .size = FIXED_HEADER + (size_t)fields_size, .at = FIXED_HEADER};
     while (fields.at < fields.size && !fields.is_broken) {
-        align(&fields, 8);
+        get_padding(&fields, 8);
         const uint8_t *code = take(&fields, 1);
         const char *type = get_signature(&fields);
         if (fields.is_broken) break;

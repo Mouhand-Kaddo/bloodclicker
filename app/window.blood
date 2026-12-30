@@ -187,6 +187,7 @@ priv fn keep_window(
         if named_start != .Some(s.profile().start) {
             named_start = .Some(s.profile().start)
             hands.System.listen_for(s.profile().start)
+            s.powers = hands.System.powers()
         }
         while news.try_recv() is .Ok(told) {
             if told is .Ended(report) && report.end == .Refused { s.powers = hands.System.powers() }

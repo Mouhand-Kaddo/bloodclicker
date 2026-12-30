@@ -43,7 +43,8 @@ OTHERS_HELD = {
     "AltGr": 128,
     "Caps Lock, Num Lock and Super": 82,
 }
-MODES = ("resize", "odd; (l)ock, it's $HOME")
+SHORTCUTS_OF_SWAY = ("bindsym F6", "bindsym --locked F6", "bindsym --to-code F6", "bindcode 72", "bindsym --release F6")
+MODES = ("resize", "odd; (l)ock, it's $HOME", """it's "quoted""")
 
 
 def refuse_where_somebody_works(desktop: Desktop):
@@ -219,7 +220,7 @@ class Test:
         for code, name in ((BACK, "Back button"), (MIDDLE, "Middle button"), (KEY_A, "A")):
             press = self.person.key if code == KEY_A else self.person.button
             hearing = self.clicker.drive("hear")
-            time.sleep(1.5)
+            time.sleep(3)
             press(code, True)
             time.sleep(0.1)
             press(code, False)
@@ -382,6 +383,45 @@ class Test:
         self.desktop.tell("create_output")
         self.desktop.tell("output HEADLESS-1 disable")
 
+    def clashes(self):
+        """The user has a shortcut of their own on the start key. It must not stop the start key, and must be there again afterwards."""
+        fired = self.desktop.folder / "fired"
+        for shortcut in SHORTCUTS_OF_SWAY if self.desktop.kind == "sway" else ("F6",):
+            if self.desktop.kind == "sway":
+                self.desktop.tell(f"{shortcut} exec touch {fired}")
+            else:
+                self.desktop.tell("eval", f'user_bind = hl.bind("{shortcut}", hl.dsp.exec_cmd("touch {fired}"))')
+            self.checks.that(f"the user's own shortcut works: {shortcut}", self.fires(fired))
+            self.stops_after(f"while the user has a shortcut on it: {shortcut}", lambda: None)
+            self.checks.that(f"it is the user's again after a run: {shortcut}", self.fires(fired))
+            run = self.clicker.run("--cps 20")
+            self.until_clicking()
+            run.kill()
+            run.wait(5)
+            self.checks.that(f"it is the user's again after SIGKILL: {shortcut}", self.fires(fired))
+            if self.desktop.kind == "sway":
+                self.desktop.tell("un" + shortcut)
+            else:
+                self.desktop.tell("eval", "user_bind:remove()")
+        self.window.take()
+        if self.desktop.kind == "sway":
+            self.desktop.tell("""mode a\\"b\\'c bindsym Escape mode default""")
+            run = self.clicker.run("--cps 20")
+            going = self.until_clicking()
+            self.desktop.tell("""mode a\\"b\\'c""")
+            said = report(run, 9)
+            self.checks.that("a run ends in a mode that no command can name", going and said["end"] == "refused", said)
+            self.desktop.enter_mode("default")
+        self.window.take()
+
+    def fires(self, fired: Path) -> bool:
+        def does() -> bool:
+            fired.unlink(missing_ok=True)
+            self.tap_start_key()
+            return eventually(fired.exists, 0.5)
+
+        return eventually(does, 4)
+
     def is_given_back(self) -> bool:
         """Whether a tap of the start key reaches a window."""
 
@@ -498,6 +538,7 @@ def main():
         "start_key",
         "company",
         "modes",
+        "clashes",
         "changes",
         "hearing",
         "own_window",

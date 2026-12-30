@@ -11,6 +11,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -25,6 +26,8 @@
 #define LOOK_MS 25
 #define ANSWER_MS 5000
 #define FEW_KEYS 8
+#define REASSIGN_NS (500 * MILLISECOND)
+#define VERDICT_PATIENCE_NS (1000 * MILLISECOND)
 #define MODIFIER_SETS 16
 #define CODES KEY_NAME_CODES
 #define NEWS_BYTES 64
@@ -36,6 +39,7 @@
 #define TAKE_THESE_KEYS_NOW 6u
 #define GLOBAL_SHORTCUTS "org.freedesktop.portal.GlobalShortcuts"
 #define PROPERTIES "org.freedesktop.DBus.Properties"
+#define GNOME_SETTINGS "ca.desrt.dconf.Writer"
 #define KDE_LOCK "org.freedesktop.ScreenSaver"
 #define GNOME_LOCK "org.gnome.ScreenSaver"
 #define GNOME_SHELL "org.gnome.Shell"
@@ -58,6 +62,8 @@ struct key {
     uint64_t pressed_ns;
     uint32_t bound;
     uint32_t modifiers;
+    uint32_t taken;
+    bool must_look;
     bool is_down;
     bool is_settled;
 };
@@ -78,6 +84,10 @@ static struct {
     struct chord told;
     struct chord bound;
     struct chord denied;
+    struct chord taken;
+    struct chord looked_up;
+    struct chord moved;
+    uint64_t bind_again_ns;
     struct bus bus;
     char session[200];
     char orphan[200];
@@ -162,6 +172,58 @@ static bool ask_kde(const char *member, const char *signature, struct packet *bo
     return is_done;
 }
 
+static uint32_t qt_shortcut(uint32_t code, uint32_t modifiers) {
+    return name_of_key(code).qt | (modifiers & SHORTCUT_CTRL ? QT_CTRL : 0) | (modifiers & SHORTCUT_ALT ? QT_ALT : 0) | (modifiers & SHORTCUT_SHIFT ? QT_SHIFT : 0) | (modifiers & SHORTCUT_SUPER ? QT_META : 0);
+}
+
+static void put_qt_keys(struct packet *body, uint32_t shortcut) {
+    size_t keys = begin_array(body, 4);
+    put_u32(body, shortcut);
+    for (int i = 0; i < 3; i++) put_u32(body, 0);
+    end_array(body, keys, 4);
+}
+
+static void skip_facts(struct reader *body) {
+    size_t size = get_u32(body);
+    get_padding(body, 8);
+    body->at += size;
+    body->is_broken |= body->at > body->size;
+}
+
+static void skip_numbers(struct reader *body) {
+    for (uint32_t count = get_u32(body) / 4; count > 0 && !body->is_broken; count--) get_u32(body);
+}
+
+static bool is_used_by_kde(uint32_t shortcut) {
+    struct packet body = {0};
+    struct heard reply;
+    put_padding(&body, 8);
+    put_qt_keys(&body, shortcut);
+    put_padding(&body, 8);
+    put_u32(&body, 0);
+    if (!ask_kde("globalShortcutsByKey", "(ai)(i)", &body, &reply)) return false;
+    struct reader *users = &reply.body;
+    size_t size = get_u32(users);
+    get_padding(users, 8);
+    for (size_t end = users->at + size; users->at < end && !users->is_broken;) {
+        get_padding(users, 8);
+        const char *facts[6];
+        for (size_t i = 0; i < sizeof facts / sizeof *facts; i++) facts[i] = get_text(users);
+        if (users->is_broken) return false;
+        if (!strstr(facts[2], "bloodclicker")) return true;
+        skip_numbers(users);
+        skip_numbers(users);
+    }
+    return false;
+}
+
+static void note_taken(uint32_t code, uint32_t modifiers, bool is_taken) {
+    pthread_mutex_lock(&shortcuts_lock);
+    if (is_taken) self.keys[code].taken |= 1u << modifiers;
+    else self.keys[code].taken &= ~(1u << modifiers);
+    pthread_mutex_unlock(&shortcuts_lock);
+}
+
 static void bind_in_kde(uint32_t code, uint32_t modifiers) {
     struct packet body = {0};
     struct heard reply;
@@ -170,19 +232,18 @@ static void bind_in_kde(uint32_t code, uint32_t modifiers) {
     put_kde_action(&body, code, modifiers);
     size_t sequences = begin_array(&body, 8);
     put_padding(&body, 8);
-    size_t keys = begin_array(&body, 4);
-    put_u32(&body, name_of_key(code).qt | (modifiers & SHORTCUT_CTRL ? QT_CTRL : 0) | (modifiers & SHORTCUT_ALT ? QT_ALT : 0) | (modifiers & SHORTCUT_SHIFT ? QT_SHIFT : 0) | (modifiers & SHORTCUT_SUPER ? QT_META : 0));
-    for (int i = 0; i < 3; i++) put_u32(&body, 0);
-    end_array(&body, keys, 4);
+    put_qt_keys(&body, qt_shortcut(code, modifiers));
     end_array(&body, sequences, 8);
     put_u32(&body, TAKE_THESE_KEYS_NOW);
     bool is_taken = !ask_kde("setShortcutKeys", "asa(ai)u", &body, &reply) || get_u32(&reply.body) == 0;
-    if (modifiers == 0) {
-        pthread_mutex_lock(&shortcuts_lock);
-        self.is_deaf = self.is_refused = is_taken;
-        if (!is_taken) self.lost_ns = 0;
-        pthread_mutex_unlock(&shortcuts_lock);
+    is_taken = is_taken || is_used_by_kde(qt_shortcut(code, modifiers));
+    note_taken(code, modifiers, is_taken);
+    pthread_mutex_lock(&shortcuts_lock);
+    if (!self.bus.is_deserted) {
+        self.is_deaf = false;
+        self.lost_ns = 0;
     }
+    pthread_mutex_unlock(&shortcuts_lock);
 }
 
 static void unbind_in_kde(uint32_t code, uint32_t modifiers) {
@@ -197,6 +258,20 @@ static void change_kde_key(uint32_t code, bool wanted) {
         if (wanted) bind_in_kde(code, modifiers);
         else unbind_in_kde(code, modifiers);
     }
+}
+
+static void look_again_in_kde(void) {
+    pthread_mutex_lock(&shortcuts_lock);
+    struct chord told = self.told;
+    bool must_look = told.code < CODES && self.keys[told.code].must_look && self.keys[told.code].bound;
+    pthread_mutex_unlock(&shortcuts_lock);
+    if (!must_look) return;
+    note_taken(told.code, told.modifiers, is_used_by_kde(qt_shortcut(told.code, told.modifiers)));
+    pthread_mutex_lock(&shortcuts_lock);
+    self.keys[told.code].must_look = false;
+    self.keys[told.code].is_settled = !self.bus.is_deserted && !self.bind_again_ns;
+    pthread_cond_broadcast(&changed);
+    pthread_mutex_unlock(&shortcuts_lock);
 }
 
 static void bind_wanted_in_kde(bool leaving) {
@@ -253,6 +328,89 @@ static struct chord wanted_chord(void) {
     return steadiest;
 }
 
+static bool is_same_shortcut(const char *shortcut, size_t size, struct chord chord) {
+    static const struct { const char *name; uint32_t bit; } MODIFIERS[] = {
+        {"<Control>", SHORTCUT_CTRL}, {"<Ctrl>", SHORTCUT_CTRL}, {"<Primary>", SHORTCUT_CTRL}, {"<Alt>", SHORTCUT_ALT}, {"<Mod1>", SHORTCUT_ALT},
+        {"<Shift>", SHORTCUT_SHIFT}, {"<Super>", SHORTCUT_SUPER}, {"<Mod4>", SHORTCUT_SUPER}, {"<Meta>", SHORTCUT_SUPER}};
+    uint32_t modifiers = 0;
+    const char *end = shortcut + size;
+    while (shortcut < end && *shortcut == '<') {
+        const char *close = memchr(shortcut, '>', (size_t)(end - shortcut));
+        if (!close) return false;
+        for (size_t i = 0; i < sizeof MODIFIERS / sizeof *MODIFIERS; i++)
+            if (strncasecmp(shortcut, MODIFIERS[i].name, strlen(MODIFIERS[i].name)) == 0) modifiers |= MODIFIERS[i].bit;
+        shortcut = close + 1;
+    }
+    const char *key = name_of_key(chord.code).xkb;
+    size_t length = (size_t)(end - shortcut);
+    return modifiers == chord.modifiers && strlen(key) == length && strncasecmp(shortcut, key, length) == 0;
+}
+
+static const char LIST_SHORTCUTS_OF_GNOME[] =
+    "exec 2>/dev/null; keys=org.gnome.settings-daemon.plugins.media-keys; "
+    "for schema in org.gnome.desktop.wm.keybindings org.gnome.mutter.keybindings org.gnome.mutter.wayland.keybindings org.gnome.shell.keybindings $keys; do "
+    "timeout 2 gsettings list-recursively $schema; done; "
+    "for path in $(timeout 2 gsettings get $keys custom-keybindings | tr -d \"[],'\"); do "
+    "case $(timeout 2 gsettings get $keys.custom-keybinding:$path command) in *'bloodclicker toggle'*) ;; "
+    "*) timeout 2 gsettings get $keys.custom-keybinding:$path binding ;; esac; done";
+
+static bool is_used_by_gnome(struct chord chord) {
+    FILE *list = popen(LIST_SHORTCUTS_OF_GNOME, "re");
+    char *line = NULL;
+    size_t room = 0;
+    bool is_used = false;
+    while (list && getline(&line, &room, list) > 0)
+        for (const char *at = strchr(line, '\''), *end; at && (end = strchr(at + 1, '\'')); at = strchr(end + 1, '\''))
+            is_used |= is_same_shortcut(at + 1, (size_t)(end - at - 1), chord);
+    free(line);
+    if (list) pclose(list);
+    return is_used;
+}
+
+static void look_up_in_gnome(void) {
+    pthread_mutex_lock(&shortcuts_lock);
+    struct chord wanted = wanted_chord();
+    bool is_known = is_same(wanted, self.looked_up);
+    self.looked_up = wanted;
+    pthread_mutex_unlock(&shortcuts_lock);
+    if (is_known) return;
+    bool is_used = wanted.code && name_of_key(wanted.code).xkb && is_used_by_gnome(wanted);
+    if (is_used) {
+        portal_close_session(&self.bus, self.session);
+        *self.session = 0;
+    }
+    pthread_mutex_lock(&shortcuts_lock);
+    if (is_used) self.bound = (struct chord){0};
+    else if (is_same(self.taken, self.denied)) self.denied = (struct chord){0};
+    self.taken = is_used ? wanted : (struct chord){0};
+    if (is_used) self.denied = wanted;
+    pthread_cond_broadcast(&changed);
+    pthread_mutex_unlock(&shortcuts_lock);
+}
+
+static bool can_be_shortcut(const char *description, struct chord chord) {
+    const char *modifiers = strchr(description, '<');
+    if (!modifiers) return !chord.modifiers && strcasestr(description, name_of_key(chord.code).xkb);
+    return is_same_shortcut(modifiers, strcspn(modifiers, " "), chord);
+}
+
+static void note_shortcuts(struct reader list, struct chord chord) {
+    char wanted[32], description[128];
+    name_action(wanted, sizeof wanted, chord.code, chord.modifiers);
+    size_t size = get_u32(&list);
+    get_padding(&list, 8);
+    for (size_t end = list.at + size; list.at < end && !list.is_broken;) {
+        get_padding(&list, 8);
+        const char *action = get_text(&list);
+        struct reader facts = list;
+        skip_facts(&list);
+        if (strcmp(action, wanted) != 0 || !find_text_option(facts, "trigger_description", description, sizeof description)) continue;
+        pthread_mutex_lock(&shortcuts_lock);
+        self.moved = can_be_shortcut(description, chord) ? (struct chord){0} : chord;
+        pthread_mutex_unlock(&shortcuts_lock);
+    }
+}
+
 static uint32_t bind_in_portal(struct chord chord) {
     char action[32], trigger[64];
     struct packet body = {0};
@@ -276,10 +434,13 @@ static uint32_t bind_in_portal(struct chord chord) {
     end_array(&body, options, 8);
     uint32_t answer = portal_ask(&self.bus, GLOBAL_SHORTCUTS, "BindShortcuts", "oa(sa{sv})sa{sv}", &body, &request, &results);
     drop_packet(&body);
+    struct reader list;
+    if (answer == PORTAL_YES && find_list_option(results, "shortcuts", &list)) note_shortcuts(list, chord);
     return answer;
 }
 
 static void bind_wanted_in_portal(void) {
+    look_up_in_gnome();
     pthread_mutex_lock(&shortcuts_lock);
     struct chord wanted = wanted_chord();
     bool is_settled = !wanted.code || is_same(wanted, self.bound) || is_same(wanted, self.denied);
@@ -368,15 +529,40 @@ static void hear_cover(struct heard *heard) {
     if (find_bool_option(heard->body, "OverviewActive", &is_there)) note_cover(&self.is_in_overview, is_there);
 }
 
+static void hear_new_settings(struct heard *heard) {
+    if (strcmp(heard->interface, GNOME_SETTINGS) == 0 && self.desktop == PORTAL_DESKTOP) {
+        const char *path = get_text(&heard->body);
+        size_t size = strlen(path);
+        if (!strstr(path, "key") && !(size && path[size - 1] == '/')) return;
+        pthread_mutex_lock(&shortcuts_lock);
+        self.looked_up = (struct chord){0};
+        pthread_mutex_unlock(&shortcuts_lock);
+    }
+    if (strcmp(heard->interface, ACCEL_INTERFACE) == 0 && strcmp(heard->member, "yourShortcutsChanged") == 0) {
+        size_t parts = get_u32(&heard->body);
+        if (parts && strcmp(get_text(&heard->body), "bloodclicker") == 0) {
+            pthread_mutex_lock(&shortcuts_lock);
+            for (uint32_t code = 0; code < CODES; code++) self.keys[code].is_settled = false;
+            pthread_mutex_unlock(&shortcuts_lock);
+            self.bind_again_ns = now_ns() + REASSIGN_NS;
+        }
+    }
+}
+
 static void hear_signal(struct heard *heard) {
     if (heard->type != BUS_SIGNAL) return;
     hear_cover(heard);
+    hear_new_settings(heard);
     bool is_kde = strcmp(heard->interface, "org.kde.kglobalaccel.Component") == 0;
     bool is_portal = strcmp(heard->interface, GLOBAL_SHORTCUTS) == 0;
     if (!is_kde && !is_portal) return;
     bool goes_down = strcmp(heard->member, is_kde ? "globalShortcutPressed" : "Activated") == 0;
     bool goes_up = strcmp(heard->member, is_kde ? "globalShortcutReleased" : "Deactivated") == 0;
     const char *owner = get_text(&heard->body);
+    if (is_portal && strcmp(heard->member, "ShortcutsChanged") == 0 && strcmp(owner, self.session) == 0) {
+        note_shortcuts(heard->body, self.bound);
+        return;
+    }
     const char *action = get_text(&heard->body);
     struct chord chord;
     bool is_ours = !heard->body.is_broken && strcmp(owner, is_kde ? "bloodclicker" : self.session) == 0 && read_action(action, &chord);
@@ -398,11 +584,13 @@ static enum desktop find_desktop(enum desktop before) {
     if (is_kde) {
         bus_watch_owner(&self.bus, ACCEL);
         bus_watch(&self.bus, "type='signal',sender='" ACCEL "',interface='org.kde.kglobalaccel.Component'");
+        bus_watch(&self.bus, "type='signal',sender='" ACCEL "',interface='" ACCEL_INTERFACE "'");
         return KDE;
     }
-    if (before != KDE && portal_number(&self.bus, GLOBAL_SHORTCUTS, "version") >= 1) {
+    if (before != KDE && bus_has(&self.bus, GNOME_SHELL) && portal_number(&self.bus, GLOBAL_SHORTCUTS, "version") >= 1) {
         portal_register(&self.bus);
         bus_watch_owner(&self.bus, GNOME_BACKEND);
+        bus_watch(&self.bus, "type='signal',interface='" GNOME_SETTINGS "',member='Notify'");
         close_orphan();
         if (portal_create_session(&self.bus, GLOBAL_SHORTCUTS, self.session, sizeof self.session)) return PORTAL_DESKTOP;
     }
@@ -440,8 +628,14 @@ static void listen_until_gone(void) {
     watch_covers();
     open_news();
     while (news != BUS_GONE && !self.bus.is_deserted && !is_closing()) {
-        if (self.desktop == KDE) bind_wanted_in_kde(false);
-        else bind_wanted_in_portal();
+        if (self.bind_again_ns && now_ns() > self.bind_again_ns) {
+            self.bind_again_ns = 0;
+            bind_again_in_kde();
+        }
+        if (self.desktop == KDE) {
+            look_again_in_kde();
+            bind_wanted_in_kde(false);
+        } else bind_wanted_in_portal();
         struct heard heard;
         news = bus_hear(&self.bus, &heard, LOOK_MS);
         for (; news == BUS_HEARD; news = bus_hear(&self.bus, &heard, 0)) hear_signal(&heard);
@@ -502,8 +696,32 @@ bool shortcuts_are_lost(void) {
     return is_lost;
 }
 
-void shortcuts_accept_refusal(void) {
+static enum start_key judge_start_key(void) {
+    if (!self.is_running || !self.told.code) return KEY_IS_HEARD;
+    if (self.told.code >= CODES) return KEY_IS_UNHEARD;
+    if (self.desktop == KDE) {
+        if (!name_of_key(self.told.code).qt) return KEY_IS_UNHEARD;
+        return self.keys[self.told.code].taken & 1u << self.told.modifiers ? KEY_IS_TAKEN : KEY_IS_HEARD;
+    }
+    if (!name_of_key(self.told.code).xkb) return KEY_IS_UNHEARD;
+    if (is_same(self.told, self.taken)) return KEY_IS_TAKEN;
+    if (is_same(self.told, self.moved)) return KEY_IS_UNHEARD;
+    return is_same(self.told, self.denied) && !self.lost_ns ? KEY_IS_DENIED : KEY_IS_HEARD;
+}
+
+enum start_key shortcuts_start_key(void) {
     pthread_mutex_lock(&shortcuts_lock);
+    enum start_key verdict = judge_start_key();
+    pthread_mutex_unlock(&shortcuts_lock);
+    return verdict;
+}
+
+void shortcuts_look_again(void) {
+    pthread_mutex_lock(&shortcuts_lock);
+    if (self.desktop == KDE && self.told.code < CODES && self.keys[self.told.code].is_settled) {
+        self.keys[self.told.code].must_look = true;
+        self.keys[self.told.code].is_settled = false;
+    }
     if (self.is_refused) self.lost_ns = 0;
     pthread_mutex_unlock(&shortcuts_lock);
 }
@@ -550,6 +768,21 @@ bool shortcuts_wait_for_answer(void) {
     bool is_answered = !is_unanswered();
     pthread_mutex_unlock(&shortcuts_lock);
     return is_answered;
+}
+
+static bool has_no_verdict(void) {
+    if (!self.is_running || judge_start_key() != KEY_IS_HEARD) return false;
+    return self.desktop == KDE ? is_unanswered() : self.told.code && !is_same(self.told, self.looked_up);
+}
+
+void shortcuts_look_at_start_key(void) {
+    pthread_mutex_lock(&shortcuts_lock);
+    uint64_t begun = now_ns();
+    while (has_no_verdict() && now_ns() - begun < VERDICT_PATIENCE_NS) {
+        self.keys[self.told.code].wanted_ns = now_ns();
+        wait_for_change(SIGNAL_LOOK_NS);
+    }
+    pthread_mutex_unlock(&shortcuts_lock);
 }
 
 void shortcuts_listen_for(uint32_t code, uint32_t modifiers) {

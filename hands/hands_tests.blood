@@ -44,3 +44,13 @@ test "someone who said no is told how to be asked again, and not to change the c
     let refused = Powers { clicks: false, hears_keys: true, knows_pointer: false, moves_pointer: false, is_wayland: true, was_refused: true }
     assert refused.trouble().contains("open it again") && !refused.trouble().contains("linux-access")
 }
+
+test "a start key that would not stop a run is named, with what to do" {
+    let fine = Powers { clicks: true, hears_keys: true, knows_pointer: false, moves_pointer: true, is_wayland: true }
+    assert fine.trouble().is_empty()
+    assert Powers { start_key: .Taken, ..fine }.trouble().contains("already uses the start key")
+    assert Powers { start_key: .Unheard, ..fine }.trouble().contains("Choose another one")
+    assert Powers { start_key: .Denied, was_refused: true, ..fine }.trouble().contains("hear the start key")
+    assert powers_from(HEARS_KEYS | KEY_IS_TAKEN).start_key == .Taken && powers_from(HEARS_KEYS | KEY_IS_TAKEN).was_refused
+    assert powers_from(HEARS_KEYS).start_key == .Heard && !powers_from(HEARS_KEYS).was_refused
+}

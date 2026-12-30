@@ -131,7 +131,7 @@ static void give_back_bindings(const struct notes *notes) {
         has_sway |= in_sway[code] = notes->bound[code];
         has_kde |= in_kde[code] = notes->bound_in_kde[code];
     }
-    if (has_sway && reach_wayland()) ears_give_back(wayland_server(), in_sway);
+    if (has_sway && reach_wayland()) ears_give_back(wayland_server(), in_sway, notes->inputs);
     if (has_kde) shortcuts_give_back(in_kde);
 }
 

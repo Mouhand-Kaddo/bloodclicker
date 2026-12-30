@@ -37,11 +37,20 @@ priv const IS_WAYLAND: u32 = 16
 priv const WAS_REFUSED: u32 = 32
 priv const HEARS_ANY_KEY: u32 = 64
 
+priv const KEY_IS_TAKEN: u32 = 128
+priv const KEY_IS_UNHEARD: u32 = 256
+priv const KEY_IS_DENIED: u32 = 512
+
+priv fn start_key_from(bits: u32) -> StartKey {
+    if bits & KEY_IS_TAKEN != 0 { .Taken } else if bits & KEY_IS_UNHEARD != 0 { .Unheard } else if bits & KEY_IS_DENIED != 0 { .Denied } else { .Heard }
+}
+
 priv fn powers_from(bits: u32) -> Powers {
+    let start_key = start_key_from(bits)
     Powers {
         clicks: bits & CLICKS != 0, hears_keys: bits & HEARS_KEYS != 0, knows_pointer: bits & KNOWS_POINTER != 0
         moves_pointer: bits & MOVES_POINTER != 0, is_wayland: bits & IS_WAYLAND != 0
-        was_refused: bits & WAS_REFUSED != 0, hears_any_key: bits & HEARS_ANY_KEY != 0
+        start_key, was_refused: bits & WAS_REFUSED != 0 || start_key != .Heard, hears_any_key: bits & HEARS_ANY_KEY != 0
     }
 }
 
