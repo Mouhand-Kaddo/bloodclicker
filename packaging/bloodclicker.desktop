@@ -1,0 +1,14 @@
+[Desktop Entry]
+Type=Application
+Name=Bloodclicker
+Comment=Click the mouse or press a key again and again
+Exec=bloodclicker
+Icon=bloodclicker
+Terminal=false
+Categories=Utility;
+Keywords=auto;clicker;mouse;click;repeat;
+Actions=toggle;
+
+[Desktop Action toggle]
+Name=Start or stop clicking
+Exec=bloodclicker toggle

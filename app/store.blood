@@ -1,0 +1,193 @@
+namespace app
+
+/// Everything that is remembered between sessions.
+@derive(Eq, Show, std.Json)
+pub struct Saved {
+    pub open: u64 = 0
+    pub lifetime_clicks: u64 = 0
+    /// Whether closing the window leaves the clicker running behind an icon next to the clock.
+    pub stays_in_tray: bool = false
+    pub profiles: Vec<click.Profile> = []
+}
+
+/// What was found in the settings folder.
+@derive(Eq, Show)
+pub struct Loaded {
+    pub saved: Saved
+    /// What the user has to know about the file. Empty when all is well.
+    pub note: str = ""
+    /// Whether the file may be written over. It may not while it holds something that would be lost.
+    pub may_save: bool = true
+    priv is_damaged: bool = false
+}
+
+/// Who may change the settings.
+pub linear enum Claim {
+    /// This window, until the claim is released or the program ends in any way.
+    Mine(std.sys.Fs.Lock)
+    /// Another window that is open now.
+    Elsewhere
+    /// Nobody can tell, because this folder cannot be locked. The window opens all the same.
+    Unknown
+}
+
+pub const OPEN_ELSEWHERE: str = "Bloodclicker is already open. Use that window, or close it first."
+
+priv const MOST_CLICKS: u64 = 1_000_000_000_000_000
+priv const BYTE_ORDER_MARK: [u8; 3] = [0xef, 0xbb, 0xbf]
+
+/// Where the settings live, or nothing when this account has no such folder.
+pub fn settings_folder() -> str needs { std.sys.Env } {
+    if std.os.target() is .Windows {
+        let base = std.sys.Env.var_non_empty("APPDATA") ?? ""
+        return if base.is_empty() { "" } else { std.path.join(base, "Bloodclicker") }
+    }
+    if std.sys.Env.var_non_empty("XDG_CONFIG_HOME") is .Some(base) { if base.starts_with("/") { return std.path.join(base, "bloodclicker") } }
+    let home = std.sys.Env.var_non_empty("HOME") ?? ""
+    if home.is_empty() { "" } else { std.path.join(home, ".config/bloodclicker") }
+}
+
+priv fn file_in(folder: str) -> str { std.path.join(folder, "profiles.json") }
+
+/// Claims the settings in `folder` for one window. The system gives the claim back when the program ends, even by a crash.
+pub fn claim_settings(folder: str) -> Claim needs { std.sys.Fs } {
+    if folder.is_empty() { return .Unknown }
+    let claimed = try {
+        std.sys.Fs.make_dir_all(folder)?
+        std.sys.Fs.try_lock_path(file_in(folder))?
+    }
+    match move claimed {
+        .Ok(.Some(lock)) => .Mine(move lock)
+        .Ok(.None) => .Elsewhere
+        .Err(_) => .Unknown
+    }
+}
+
+priv const CLAIM_PATIENCE_MS: i64 = 1_000
+
+priv fn run_mark(folder: str) -> str { std.path.join(folder, "terminal-run") }
+
+/// Marks that a run from a terminal is going on, until the claim is released or the program ends in any way. Several may go on at once.
+pub fn claim_run(folder: str) -> Claim needs { std.sys.Fs, std.sys.Clock } {
+    if folder.is_empty() { return .Unknown }
+    let claimed = try {
+        std.sys.Fs.make_dir_all(folder)?
+        std.sys.Fs.lock_path_within(run_mark(folder), std.time.millis(CLAIM_PATIENCE_MS), .Shared)?
+    }
+    match move claimed {
+        .Ok(lock) => .Mine(move lock)
+        .Err(_) => .Unknown
+    }
+}
+
+/// Whether a run from a terminal is going on.
+pub fn is_run_claimed(folder: str) -> bool needs { std.sys.Fs } {
+    if folder.is_empty() { return false }
+    match move (try std.sys.Fs.try_lock_path(run_mark(folder))) {
+        .Ok(.Some(lock)) => {
+            std.sys.Fs.Lock.release(move lock)
+            false
+        }
+        .Ok(.None) => true
+        .Err(_) => false
+    }
+}
+
+pub fn Claim.release(move c: Claim) needs { std.sys.Fs } {
+    match move c {
+        .Mine(lock) => std.sys.Fs.Lock.release(move lock)
+        .Elsewhere | .Unknown => {}
+    }
+}
+
+/// `saved` with at least one profile, one of them open, and no number out of range.
+pub fn mended(saved: Saved) -> Saved {
+    let profiles = [p.tidied() for p in saved.profiles]
+    if profiles.is_empty() { profiles.push(click.Profile {}) }
+    let open = std.num.min(saved.open, profiles.len() - 1)
+    Saved { open, profiles, lifetime_clicks: std.num.min(saved.lifetime_clicks, MOST_CLICKS), stays_in_tray: saved.stays_in_tray }
+}
+
+/// The fields of the JSON object `raw` that make sense in a `T` on their own, as a new object. Damage at the end costs only what comes after it.
+priv fn sound_fields<T: std.Json>(raw: [u8]) -> str {
+    let kept: Vec<str> = []
+    let rest = std.json.Cursor.new(raw)
+    while (try rest.next_field()) is .Ok(.Some(field)) {
+        let one = try {
+            let name = std.json.encode(field.key_str()?)
+            let value = std.bytes.to_str(field.value.raw()?) ?? ""
+            "$name:$value"
+        }
+        if one is .Ok(pair) { if (try std.json.decode<T>("{$pair}")).is_ok() { kept.push(pair) } }
+    }
+    "{${std.text.join(kept, ",")}}"
+}
+
+/// What can still be read of damaged settings. A value that makes no sense is replaced by its default.
+priv fn salvaged(raw: [u8]) -> Saved {
+    let saved = std.json.decode<Saved>(sound_fields<Saved>(raw)) ?? Saved {}
+    let listed = (try std.json.Cursor.new(raw).field("profiles")).ok()
+    let .Some(rest) = listed else { return saved }
+    saved.profiles.clear()
+    while (try rest.next_elem()) is .Ok(.Some(one)) {
+        let fields = (try one.raw()).ok() ?? raw[0..0]
+        if fields.len() > 0 && fields[0] == '{' { saved.profiles.push(std.json.decode<click.Profile>(sound_fields<click.Profile>(fields)) ?? click.Profile {}) }
+    }
+    saved
+}
+
+/// Reads the settings in `folder` and leaves the file as it is.
+pub fn peek(folder: str) -> Loaded needs { std.sys.Fs } {
+    if folder.is_empty() { return Loaded { saved: mended(Saved {}), note: "This account has no folder for settings, so your profiles cannot be saved.", may_save: false } }
+    let path = file_in(folder)
+    let raw = std.sys.Fs.read(path) catch {
+        std.sys.IoError { kind: .NotFound, .. } => return Loaded { saved: mended(Saved {}) }
+        std.sys.IoError { .. } => return Loaded {
+            saved: mended(Saved {}), may_save: false
+            note: "Your profiles cannot be opened now, so nothing you change is saved. Close other programs that use $path, then start Bloodclicker again."
+        }
+    }
+    let text: [u8] = if raw.view_of().starts_with(BYTE_ORDER_MARK) { raw[BYTE_ORDER_MARK.len()..raw.len()] } else { raw[0..raw.len()] }
+    if (try std.json.decode_bytes<Saved>(text)) is .Ok(saved) { return Loaded { saved: mended(saved) } }
+    Loaded { saved: mended(salvaged(text)), may_save: false, is_damaged: true, note: "The file with your profiles is damaged. Open the Bloodclicker window once to repair it: $path" }
+}
+
+/// Reads the settings in `folder` for the window that will change them. A damaged file is kept under a new name and then repaired.
+pub fn load(folder: str) -> Loaded needs { std.sys.Fs } {
+    let found = peek(folder)
+    if !found.is_damaged { return found }
+    let kept = keep_copy(file_in(folder)) catch {
+        std.sys.IoError { .. } => return Loaded { note: "Your profiles are damaged and could not be copied, so nothing you change is saved. Copy ${file_in(folder)} yourself, then delete it.", ..found }
+    }
+    let why = save(folder, found.saved)
+    let repaired = "Your profiles were damaged. Check them before you start. The old file is kept as $kept"
+    Loaded { may_save: true, note: if why.is_empty() { repaired } else { "$repaired. $why" }, ..found }
+}
+
+/// Copies the file at `path` to a name that is still free, and returns that name.
+priv fn keep_copy(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let free = "$path.unreadable"
+    let n: u64 = 2
+    while std.sys.Fs.exists(free)? {
+        free = "$path.unreadable-$n"
+        n += 1
+    }
+    let _ = std.sys.Fs.copy_file(path, free)?
+    free
+}
+
+/// Writes the settings. Returns why that failed, for the user, or nothing when it worked. The old file stays whole until the new one is complete.
+pub fn save(folder: str, saved: Saved) -> str needs { std.sys.Fs } {
+    if folder.is_empty() { return "Your changes are not saved, because this account has no folder for settings." }
+    let text = std.json.format_pretty(std.json.encode(saved)) ?? std.json.encode(saved)
+    let done = try {
+        std.sys.Fs.make_dir_all(folder)?
+        std.sys.Fs.write_durable(file_in(folder), std.bytes.of_str(text), .Ordered)?
+    }
+    match done {
+        .Ok(_) => ""
+        .Err(std.sys.IoError { kind: .Other { code }, .. }) if code == std.os.ENOSPC => "Your changes are not saved, because the disk is full. Free some space."
+        .Err(std.sys.IoError { kind: .Denied | .NotPermitted, .. }) => "Your changes are not saved. Allow this account to write to $folder"
+        .Err(_) => "Your changes are not saved. Check that $folder can be written to."
+    }
+}

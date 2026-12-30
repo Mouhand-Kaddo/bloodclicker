@@ -1,0 +1,11 @@
+#!/bin/sh
+set -eu
+root=$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd)
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+export XDG_RUNTIME_DIR="$work"
+program="$root/dist/bin/bloodclicker"
+"$root/tools/build"
+"$root/tools/build-driver" "$work/driver"
+env -u WAYLAND_DISPLAY xvfb-run --auto-servernum --server-args='-screen 0 1280x800x24' \
+  uv run --quiet --no-project --with xcffib==1.7.0 python "$root/tools/x11_clicks.py" "$program" "$work/driver"

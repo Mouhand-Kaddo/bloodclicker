@@ -1,0 +1,12 @@
+#!/bin/sh
+set -eu
+. "$(dirname -- "$0")/env"
+cd "$root"
+mkdir -p dist/bin dist/lib/bloodclicker
+blood build app.main -o dist/bin/bloodclicker "$@"
+cp .toolchain/wgpu/lib/libwgpu_native.so dist/lib/bloodclicker/
+if readelf -d dist/bin/bloodclicker | grep -i 'runpath\|rpath' | grep -q '/home\|/tmp\|\.toolchain'; then
+  echo "build: the program would load libraries from a folder its user can write to" >&2
+  exit 1
+fi
+echo "Built dist/bin/bloodclicker"

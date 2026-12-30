@@ -1,0 +1,12 @@
+#!/bin/sh
+set -eu
+. "$(dirname -- "$0")/env"
+out=$1
+place=$(mktemp -d)
+trap 'rm -rf "$place"' EXIT
+cp -R "$root/click" "$root/hands" "$root/tools/driver" "$place/"
+version=$(sed -n 's/.*toolchain: "\(.*\)".*/\1/p' "$root/workspace.blood")
+printf 'Workspace {\n    members: ["click", "hands", "driver"]\n    toolchain: "%s"\n}\n' "$version" >"$place/workspace.blood"
+cd "$place"
+unset BLOOD_CC
+blood --db "$HOME/.cache/bloodclicker-db/driver" build driver.main -o "$out"

@@ -1,0 +1,41 @@
+namespace click
+
+priv const DRIFT_KEPT: f64 = 0.95
+priv const DRIFT_ADDED: f64 = 0.312
+
+/// Hands out the time from each click to the next. The average is always the speed that was asked for.
+pub struct Rhythm {
+    priv dice: std.rand.Rng
+    priv spread: f64
+    priv feel: Feel
+    priv drift: f64
+}
+
+pub fn Rhythm.new(p: Profile, seed: u64) -> Rhythm {
+    Rhythm { dice: std.rand.seeded(seed), spread: p.spread_percent.to_f64() / 100.0, feel: p.feel, drift: 0.0 }
+}
+
+/// `average_ns`, varied. `Even` lands anywhere in the range alike; `Human` bunches around the middle and slowly speeds up and tires.
+pub fn Rhythm.vary(mut r: Rhythm, average_ns: f64) -> u64 {
+    if r.spread <= 0.0 { return average_ns.to_u64() }
+    let swing = match r.feel {
+        .Even => r.dice.range_f64(-1.0, 1.0)
+        .Human => {
+            r.drift = r.drift * DRIFT_KEPT + r.dice.normal() * DRIFT_ADDED
+            std.num.clamp(r.dice.normal() * 0.35 + r.drift * 0.25, -1.0, 1.0)
+        }
+    }
+    (average_ns * (1.0 + r.spread * swing)).to_u64()
+}
+
+/// A place at most `reach` pixels from (0, 0), every spot in the circle alike.
+pub fn Rhythm.scatter(mut r: Rhythm, reach: u32) -> (i32, i32) {
+    if reach == 0 { return (0, 0) }
+    let far = reach.to_f64()
+    while true {
+        let x = r.dice.range_f64(-far, far)
+        let y = r.dice.range_f64(-far, far)
+        if x * x + y * y <= far * far { return (x.round().to_i32(), y.round().to_i32()) }
+    }
+    (0, 0)
+}

@@ -1,0 +1,15 @@
+#!/bin/sh
+set -eu
+root=$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd)
+[ "${BLOODCLICKER_THROWAWAY_MACHINE:-}" = yes ] || {
+  echo "test-uinput: this really clicks and types. Run it only in a throwaway sandbox: tools/test-boat" >&2
+  exit 1
+}
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+export XDG_RUNTIME_DIR="$work"
+program="$root/dist/bin/bloodclicker"
+"$root/tools/build"
+"$root/tools/build-driver" "$work/driver"
+xvfb-run --auto-servernum --server-args='-screen 0 1280x800x24' \
+  env WAYLAND_DISPLAY=wayland-test python3 "$root/tools/uinput_clicks.py" "$program" "$work/driver"

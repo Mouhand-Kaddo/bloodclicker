@@ -1,0 +1,41 @@
+#!/bin/sh
+set -eu
+root=$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd)
+[ "${BLOODCLICKER_THROWAWAY_MACHINE:-}" = yes ] || {
+  echo "test-hyprland: this ends the desktop of the computer and adds a made-up screen. Run it only in a throwaway sandbox: tools/test-boat" >&2
+  exit 1
+}
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+chmod 755 "$work"
+"$root/tools/build"
+"$root/tools/build-driver" "$work/driver"
+docker build --quiet --tag bloodclicker-hyprland - <"$root/tools/hyprland.dockerfile" >/dev/null
+sudo -n systemctl stop display-manager 2>/dev/null || true
+sudo -n modprobe vkms
+screen=$(find /sys/devices -path '*vkms*' -name 'card[0-9]*' -exec basename {} \; | grep -v - | head -n 1)
+sudo -n chmod 666 "/dev/dri/$screen"
+
+start() {
+  name=$1
+  shift
+  (
+    status=0
+    docker run --rm --init --network none --shm-size 512m --cap-add SYS_ADMIN --device "/dev/dri/$screen" --volume /run/udev:/run/udev:ro \
+      --volume "$root:/bloodclicker:ro" --volume "$work:/work:ro" --env "BLOODCLICKER_TEST_SCREEN=/dev/dri/$screen" bloodclicker-hyprland \
+      sh -c 'SEATD_VTBOUND=0 seatd -g seat >/dev/null 2>&1 & sleep 0.5; exec setpriv --reuid tester --regid tester --init-groups env HOME=/home/tester PYTHONDONTWRITEBYTECODE=1 python3 -u /bloodclicker/tools/wayland_clicks.py "$@"' \
+      desktop "$@" >"$work/$name.log" 2>&1 || status=$?
+    echo "$status" >"$work/$name.status"
+  ) &
+}
+
+start hyprland hyprland /bloodclicker/dist/bin/bloodclicker /work/driver
+start newest-sway sway /bloodclicker/dist/bin/bloodclicker /work/driver
+wait
+failed=0
+for name in hyprland newest-sway; do
+  echo "== $name"
+  cat "$work/$name.log"
+  [ "$(cat "$work/$name.status")" = 0 ] || failed=1
+done
+exit "$failed"

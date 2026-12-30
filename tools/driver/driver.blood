@@ -1,0 +1,51 @@
+/// Does with the real mouse and keyboard what `bloodclicker run` has no option for, so that tests can watch it.
+namespace driver
+
+priv const RUN_WHILE_HELD: click.Profile = click.Profile { amount: 50.0 }
+
+priv fn say(line: str) needs { std.sys.Stdio } { let _ = try std.sys.Stdio.write_out("$line\n") }
+
+priv fn run_while_held() needs { std.sys.Stdio, std.sys.Clock, click.Hands } {
+    while !click.Hands.is_down(RUN_WHILE_HELD.start.key) { std.sys.Clock.sleep(std.time.millis(5)) }
+    let report = click.run(RUN_WHILE_HELD, 7, true, { => false }, { _ => () })
+    say(std.text.show(report.end))
+}
+
+priv fn hold() needs { std.sys.Clock, click.Hands } {
+    let _ = click.Hands.send([click.Stroke { key: click.LEFT, down: true }])
+    std.sys.Clock.sleep(std.time.seconds(20))
+}
+
+priv fn where() needs { std.sys.Stdio, click.Hands } {
+    let at = click.Hands.pointer() ?? click.Spot { x: -1, y: -1 }
+    let screens = click.Hands.screens()
+    let right = screens.fold(-1i32, { most, a => std.num.max(most, a.right) })
+    let bottom = screens.fold(-1i32, { most, a => std.num.max(most, a.bottom) })
+    say("${at.x} ${at.y} $right $bottom")
+}
+
+priv fn screens() needs { std.sys.Stdio, click.Hands } {
+    say(std.text.join(["${a.left},${a.top},${a.right},${a.bottom}" for a in click.Hands.screens()], " "))
+}
+
+priv fn hear() needs { std.sys.Stdio, std.sys.Clock, click.Hands } {
+    let until = std.sys.Clock.now() + 5_000_000_000
+    if click.hear_chord({ => std.sys.Clock.now() > until }) is .Some(chord) { say(chord.name()) } else { say("nothing") }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, hands.Libclick, hands.Linux, hands.LinuxSystem } {
+        let _ = click.Hands.is_down(click.ESCAPE)
+        hands.System.listen_for(RUN_WHILE_HELD.start)
+        say("ready")
+        match std.os.args()[0] {
+            "run_while_held" => run_while_held()
+            "hold" => hold()
+            "where" => where()
+            "screens" => screens()
+            "hear" => hear()
+            _ => return 2
+        }
+    }
+    0
+}

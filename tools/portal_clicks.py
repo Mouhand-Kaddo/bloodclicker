@@ -1,0 +1,380 @@
+"""Clicks on a KDE or a GNOME started for this test alone, after answering the questions the desktop itself asks.
+
+The desktop, its portal, its questions and the clicks are real. Only the person who answers and types is made up.
+"""
+
+import gc
+import json
+import os
+import shutil
+import signal
+import stat
+import subprocess
+import sys
+import tempfile
+import time
+from collections.abc import Callable
+from pathlib import Path
+from xml.etree import ElementTree
+
+from clicker_under_test import KEY_F6, LEFT, Checks, Clicker, eventually, report
+from ei_person import Person
+from wayland_clicks import Test, pairs, refuse_where_somebody_works, strokes
+from wayland_desktops import Desktop
+from wayland_wire import Window
+
+KEY_ESC, KEY_ENTER, KEY_LEFTALT, KEY_LEFTCTRL, KEY_LEFTSHIFT = 1, 28, 56, 29, 42
+KEY_S, KEY_A, KEY_I = 31, 30, 23
+ROOT = Path(__file__).resolve().parent.parent
+SHELLS = {
+    "kde": ["kwin_wayland", "--virtual", "--no-lockscreen", "--width", "1280", "--height", "800", "--socket", "wayland-9"],
+    "gnome": ["gnome-shell", "--headless", "--no-x11", "--virtual-monitor", "1280x800", "--wayland-display", "wayland-9"],
+}
+
+
+RESTARTS = {
+    "kde": [("the desktop portal", "xdg-desktop-portal$")],
+    "gnome": [
+        ("the desktop portal", "xdg-desktop-portal$"),
+        ("its GNOME part", "xdg-desktop-portal-gnome"),
+        ("all of it", "/usr/lib/xdg-desktop-portal"),
+    ],
+}
+
+
+class PortalDesktop(Desktop):
+    def __init__(self, kind: str, folder: Path):
+        self.kind = kind
+        self.folder = folder
+        self.processes: list[subprocess.Popen] = []
+        applications = folder / ".local/share/applications"
+        applications.mkdir(parents=True)
+        shutil.copy(ROOT / "packaging/bloodclicker.desktop", applications)
+        self.address = f"unix:path={folder}/bus"
+        self.outside = {
+            "HOME": str(folder),
+            "PATH": f"{ROOT}/dist/bin:/usr/bin",
+            "LANG": "C.UTF-8",
+            "XDG_SESSION_TYPE": "wayland",
+            "XDG_CURRENT_DESKTOP": kind.upper(),
+            "DBUS_SESSION_BUS_ADDRESS": self.address,
+        } | ({"KDE_FULL_SESSION": "true", "KDE_SESSION_VERSION": "6"} if kind == "kde" else {})
+        around = self.outside | {"XDG_RUNTIME_DIR": str(folder / "desktop"), "WAYLAND_DISPLAY": "wayland-9"}
+        log = (folder / "bus.log").open("w")
+        command = ["dbus-daemon", "--session", "--nofork", f"--address={self.address}"]
+        self.processes.append(subprocess.Popen(command, env=around, stdout=log, stderr=log))
+        eventually((folder / "bus").exists)
+        self.server, _ = self.start("desktop", SHELLS[kind])
+
+    def person(self) -> Person:
+        until = time.monotonic() + 20
+        while True:
+            try:
+                return Person(self.kind, self.address)
+            except Exception as trouble:
+                if time.monotonic() > until:
+                    sys.exit(f"nobody could sit down at this desktop: {trouble}")
+                time.sleep(0.2)
+
+
+class AskedClicker(Clicker):
+    """Tells `on_new_key` whenever a start key is used that is not the one of the run before. GNOME remembers only the latest."""
+
+    def __init__(self, program: str, driver: str, environment: dict[str, str], on_new_key: Callable[[], None]):
+        super().__init__(program, driver, environment)
+        self.on_new_key = on_new_key
+        self.key = "f6"
+
+    def uses(self, key: str):
+        if key != self.key:
+            self.key = key
+            self.on_new_key()
+
+    def run(self, options: str) -> subprocess.Popen:
+        process = super().run(options)
+        words = options.split()
+        self.uses(words[words.index("--start-key") + 1] if "--start-key" in words else "f6")
+        return process
+
+    def drive(self, *args: str) -> subprocess.Popen:
+        process = super().drive(*args)
+        self.uses("f6")
+        return process
+
+
+class PortalTest(Test):
+    def __init__(self, desktop: PortalDesktop, program: str, driver: str):
+        self.desktop = desktop
+        self.checks = Checks()
+        self.clicker = AskedClicker(program, driver, desktop.inside, self.allow_start_key)
+        self.person = desktop.person()
+        self.window = Window(desktop.path)
+        self.sees_pointer = False
+        self.token = desktop.folder / ".config/bloodclicker/desktop-permission"
+        if desktop.kind == "gnome":
+            self.leave_overview()
+        self.person.move(600, 400)
+        self.wait_for_a_first_click()
+
+    def leave_overview(self):
+        """GNOME starts with an overview of all windows, which keeps the mouse and the keyboard to itself."""
+        until = time.monotonic() + 15
+        while not (self.window.is_focused and self.window.is_entered) and time.monotonic() < until:
+            self.person.tap(KEY_ESC)
+            time.sleep(1)
+            self.person.move(500, 300)
+            self.person.move(600, 400)
+            time.sleep(0.2)
+
+    def is_asked(self, seconds: float = 8) -> bool:
+        """Whether a question of the desktop took the keyboard away from the window."""
+        asked = eventually(lambda: not self.window.is_focused, seconds)
+        if asked:
+            time.sleep(0.8)
+        return asked
+
+    def is_back(self) -> bool:
+        return eventually(lambda: self.window.is_focused, 5)
+
+    def allow_start_key(self):
+        if self.desktop.kind == "gnome":
+            self.checks.that("GNOME asks about the start key", self.is_asked())
+            self.person.tap(KEY_LEFTALT, KEY_A)
+            self.is_back()
+
+    def allow_clicks(self):
+        if self.desktop.kind == "gnome":
+            self.person.tap(KEY_LEFTALT, KEY_I)
+            time.sleep(0.3)
+            self.person.tap(KEY_LEFTALT, KEY_S)
+        else:
+            self.person.tap(KEY_ENTER)
+
+    def first_use(self):
+        checks, clicker, window = self.checks, self.clicker, self.window
+        clicker.output("check")
+        checks.that("asking what works opens no question", not self.is_asked(1))
+        run = clicker.run("--cps 20 --clicks 5")
+        self.allow_start_key()
+        checks.that("the first run opens the desktop's question", self.is_asked())
+        checks.that("nothing is clicked before the answer", not [s for s in window.take() if s.kind == "button"])
+        self.person.tap(KEY_ESC)
+        said = report(run, 10)
+        self.is_back()
+        checks.that("a no ends the run", said["end"] == "refused" and not self.token.exists(), said)
+        checks.that("a no is not followed by another question", not self.is_asked(2))
+        window.take()
+
+        run = clicker.run("--cps 20 --clicks 5")
+        checks.that("a new run asks again", self.is_asked())
+        run.send_signal(signal.SIGINT)
+        said = report(run, 5)
+        checks.that("Ctrl+C takes the question away and clicks nothing", said["end"] == "asked" and self.is_back(), said)
+        checks.that("nothing was clicked", not [s for s in window.take() if s.kind == "button"])
+
+        run = clicker.run("--cps 20 --clicks 5")
+        asked = self.is_asked()
+        self.kill_portal()
+        said = report(run, 10)
+        checks.that("a run ends when the portal dies while its question is open", asked and said["end"] == "refused", said)
+        self.is_back()
+
+        run = clicker.run("--cps 20 --clicks 5")
+        self.is_asked()
+        self.allow_clicks()
+        said = report(run, 10)
+        seen = strokes([s for s in window.take() if s.kind == "button"])
+        checks.that("a yes lets it click", said["end"] == "clicks" and seen == pairs(LEFT, 5), (said, seen))
+        self.is_back()
+        mode = stat.S_IMODE(self.token.stat().st_mode) if self.token.exists() else None
+        checks.that("the permission is kept where only this user can read it", mode == 0o600, mode and oct(mode))
+
+        run = clicker.run("--cps 20 --clicks 5")
+        asked = self.is_asked(2)
+        said = report(run, 10)
+        checks.that("the next run does not ask", not asked and said["end"] == "clicks", said)
+        window.take()
+
+    def early_tap(self):
+        """The start key counts from the first click on, also while the desktop is still being told about it."""
+        ends = []
+        for _ in range(12):
+            run = self.clicker.run("--cps 50 --clicks 100")
+            eventually(lambda: self.window.seen)
+            self.person.tap(KEY_F6)
+            ends.append(report(run, 8)["end"])
+            self.window.take()
+        self.checks.that("a tap of the start key right after the first click stops it, 12 times", ends == ["start_key"] * 12, ends)
+
+    def two_at_once(self):
+        """GNOME gives a key to one program only, so the Bloodclicker that hears it tells the others."""
+        first, second = self.clicker.run("--cps 20"), self.clicker.run("--cps 20")
+        going = eventually(lambda: len(self.window.seen) > 20)
+        self.person.tap(KEY_F6)
+        ends = [report(run, 5)["end"] for run in (first, second)]
+        self.checks.that("the start key stops every Bloodclicker that runs", going and ends == ["start_key"] * 2, ends)
+        self.window.take()
+
+    def killed(self):
+        run = self.clicker.drive("hold")
+        held = eventually(lambda: strokes(self.window.seen) == [(LEFT, True)])
+        run.kill()
+        let_go = eventually(lambda: strokes(self.window.seen) == pairs(LEFT, 1), 2)
+        self.checks.that("SIGKILL lets go of a held button", held and let_go, strokes(self.window.take()))
+        self.person.tap(KEY_F6)
+        given_back = eventually(lambda: strokes(self.window.seen) == pairs(KEY_F6, 1), 2)
+        self.checks.that("windows get the start key again after SIGKILL", given_back, strokes(self.window.take()))
+        if self.desktop.kind == "kde":
+            self.others_leave()
+
+    def others_leave(self):
+        """KDE knows all Bloodclickers as one program, so one that leaves must not take the start key from the rest."""
+        for name in ("ended", "was killed"):
+            first, second = self.clicker.run("--cps 20"), self.clicker.run("--cps 20")
+            eventually(lambda: len(self.window.seen) > 20)
+            if name == "ended":
+                first.terminate()
+            else:
+                first.kill()
+            first.wait(5)
+            time.sleep(1.5)
+            self.person.tap(KEY_F6)
+            said = report(second, 4)
+            self.checks.that(f"the start key still works after another Bloodclicker {name}", said["end"] == "start_key", said)
+            self.window.take()
+
+    def kill_portal(self):
+        subprocess.run(["pkill", "-f", "/usr/lib/xdg-desktop-portal"], check=False)
+
+    def lose_session(self) -> int:
+        """Closes every session for shortcuts at GNOME's side, while the permission to click stays."""
+        top = "/org/freedesktop/portal/desktop/session"
+        backend = "org.freedesktop.impl.portal.desktop.gnome"
+        closed = 0
+        for owner in self.children(backend, top):
+            for name in self.children(backend, f"{top}/{owner}"):
+                session = self.person.bus.get_object(backend, f"{top}/{owner}/{name}", introspect=False)
+                session.Close(dbus_interface="org.freedesktop.impl.portal.Session")
+                closed += 1
+        return closed
+
+    def children(self, owner: str, path: str) -> list[str]:
+        thing = self.person.bus.get_object(owner, path, introspect=False)
+        tree = ElementTree.fromstring(str(thing.Introspect(dbus_interface="org.freedesktop.DBus.Introspectable")))
+        return [node.get("name") for node in tree.findall("node")]
+
+    def portal_stays_away(self):
+        """Without the portal nobody could stop a run, so an open window must not click."""
+        until = time.monotonic() + 12
+        self.kill_portal()
+        told = self.clicker.toggle()
+        clicked = False
+        while time.monotonic() < until:
+            self.kill_portal()
+            time.sleep(0.05)
+            clicked |= bool(self.window.seen)
+        self.checks.that("nothing clicks while the start key cannot be heard", told == 0 and not clicked)
+        time.sleep(4)
+        if self.clicks_now():
+            self.clicker.toggle()
+
+    def clicks_now(self) -> bool:
+        self.window.take()
+        time.sleep(0.4)
+        return bool(self.window.take())
+
+    def portal_restarted(self):
+        """A window of Bloodclicker stays open while the programs that pass on the start key come and go."""
+        home = self.desktop.folder / "settings"
+        (home / "bloodclicker").mkdir(parents=True)
+        (home / "bloodclicker/profiles.json").write_text(json.dumps({"profiles": [{"name": "Clicking", "amount": 20.0}]}))
+        shutil.copy(self.token, home / "bloodclicker/desktop-permission")
+        settings = {"XDG_CONFIG_HOME": str(home), "XDG_DATA_HOME": str(home)}
+        app = subprocess.Popen([self.clicker.program], env=self.desktop.inside | settings)
+        self.clicker.runs.append(app)
+        time.sleep(4)
+        self.person.move(20, 780)
+        self.checks.that("the start key starts and stops the open window", self.key_works())
+        for name, pattern in RESTARTS[self.desktop.kind]:
+            subprocess.run(["pkill", "-f", pattern], check=False)
+            time.sleep(4)
+            self.checks.that(f"the start key still works after {name} restarted", self.key_works())
+            told = self.clicker.toggle()
+            going = eventually(self.clicks_now, 8)
+            self.person.tap(KEY_F6)
+            time.sleep(0.3)
+            stopped = not self.clicks_now()
+            self.checks.that(
+                f"and it stops a run started another way after {name} restarted",
+                (told, going, stopped) == (0, True, True),
+                (told, going, stopped),
+            )
+            if not stopped:
+                self.clicker.toggle()
+        if self.desktop.kind == "gnome":
+            self.person.tap(KEY_F6)
+            going = eventually(self.clicks_now, 8)
+            closed = self.lose_session()
+            time.sleep(3)
+            self.person.tap(KEY_F6)
+            time.sleep(0.5)
+            self.checks.that(
+                "the start key stops a run after GNOME closed its sessions", going and closed and not self.clicks_now(), closed
+            )
+        if self.desktop.kind == "gnome":
+            self.portal_stays_away()
+        self.checks.that("and the start key works again afterwards", self.key_works())
+        app.terminate()
+        app.wait(5)
+        self.window.take()
+
+    def key_works(self) -> bool:
+        self.person.tap(KEY_F6)
+        going = eventually(self.clicks_now, 8)
+        self.person.tap(KEY_F6)
+        time.sleep(0.3)
+        return going and not self.clicks_now()
+
+    def portal_gone(self):
+        run = self.clicker.run("--every 5s --hold 95")
+        held = eventually(lambda: strokes(self.window.seen) == [(LEFT, True)])
+        self.kill_portal()
+        said = report(run, 15)
+        seen = strokes(self.window.take())
+        self.checks.that(
+            "it stops, with the button up, when the permission is gone",
+            held and said["end"] == "refused" and seen == pairs(LEFT, 1),
+            (said, seen),
+        )
+        run = self.clicker.run("--cps 20 --clicks 3")
+        said = report(run, 20)
+        self.checks.that("the next run gets the permission back without a question", said["end"] == "clicks", said)
+        self.window.take()
+
+
+def main():
+    gc.disable()
+    kind, program, driver = sys.argv[1:4]
+    parts = sys.argv[4:] or ["clicks", "places", "start_key", "early_tap", "two_at_once", "killed", "leaving", "paused"]
+    parts += [] if sys.argv[4:] else ["speed", "portal_restarted", "portal_gone", "desktop_gone"]
+    signal.signal(signal.SIGINT, signal.default_int_handler)
+    with tempfile.TemporaryDirectory(prefix="bc", dir="/tmp", ignore_cleanup_errors=True) as folder:
+        desktop = PortalDesktop(kind, Path(folder))
+        try:
+            refuse_where_somebody_works(desktop)
+            test = PortalTest(desktop, program, driver)
+            try:
+                for part in ("first_use", *parts):
+                    getattr(test, part)()
+            finally:
+                test.clicker.stop_all()
+        finally:
+            if os.environ.get("BLOODCLICKER_LOGS"):
+                for log in Path(folder).glob("*.log"):
+                    print(f"-- {log.name}\n{log.read_text(errors='replace')[-6000:]}")
+            desktop.stop()
+    test.checks.finish()
+
+
+if __name__ == "__main__":
+    main()

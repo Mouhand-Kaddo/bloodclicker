@@ -1,0 +1,544 @@
+namespace app
+
+/// A box that takes a number or a name.
+@derive(Copy, Eq, Show)
+pub enum Entry { Amount, Spread, Hold, Scatter, Clicks, Seconds, Delay, Name }
+
+pub const ENTRIES: [Entry; 8] = [.Amount, .Spread, .Hold, .Scatter, .Clicks, .Seconds, .Delay, .Name]
+
+/// What the clicker is listening for on behalf of the window.
+@derive(Copy, Eq, Show)
+pub enum Ear { Nothing, StartKey, ClickedKey, Points, Clicks }
+
+/// Whether it clicks.
+@derive(Copy, Eq, Show)
+pub enum Pulse { Still, Beating(click.Tally) }
+
+@derive(Eq, Show)
+pub enum Msg {
+    Typed { entry: Entry, text: str }
+    WaitTyped { step: u64, text: str }
+    /// Gives a point the next mouse button, and the chosen key after the last one.
+    TurnStepKey(u64)
+    PickUnit(click.Unit)
+    PickKey(click.Key)
+    PickTaps(u32)
+    PickFeel(click.Feel)
+    PickTrigger(click.Trigger)
+    /// Whether the speed is written as the time between clicks. The speed itself stays the same.
+    SetAsWait(bool)
+    FollowRoute(bool)
+    UseRouteWaits(bool)
+    ShowMoreSteps
+    ToggleCorner
+    ToggleEdge
+    ToggleMoved
+    ToggleTray
+    HearStartKey
+    HearClickedKey
+    PickPoints
+    /// Asks for a new position for a point.
+    PickAgain(u64)
+    Record
+    StopListening
+    /// A key typed into the window while it waits for one.
+    KeyTyped(click.Chord)
+    /// Ends the listening and keeps everything as it was.
+    GiveUp
+    RemoveStep(u64)
+    AskToClear
+    ClearRoute
+    KeepIt
+    Go
+    OpenProfile(u64)
+    AddProfile
+    AskToRemove
+    RemoveProfile
+    Heard(click.News)
+    GoBack
+    Closing
+    Asked(hands.Ask)
+}
+
+/// What the window asks before it throws something away.
+@derive(Copy, Eq, Show)
+pub enum Question { Nothing, RemoveProfile, ClearRoute }
+
+pub const LISTED_STEPS: u64 = 40
+pub const MOST_LISTED_STEPS: u64 = 400
+pub const CORNER_PX: u32 = 30
+pub const EDGE_PX: u32 = 10
+pub const MOST_PROFILES: u64 = 50
+priv const NAME_CELLS: u64 = 60
+
+/// What was typed as the wait of a point and cannot be used.
+@derive(Eq, Show)
+pub struct BadWait { pub step: u64, pub text: str }
+
+pub const MOUSE_BUTTONS: [(click.Key, str); 5] = [(click.LEFT, "Left"), (click.RIGHT, "Right"), (click.MIDDLE, "Middle"), (click.BACK, "Back"), (click.FORWARD, "Forward")]
+
+/// How far a list is scrolled, how far it can be, and how much of it is in sight.
+@derive(Copy, Eq, Show)
+pub struct Scrolled { pub at: f32 = 0.0, pub most: f32 = 0.0, pub view: f32 = 0.0 }
+
+@derive(Eq, Show)
+pub struct State {
+    pub saved: Saved = Saved { profiles: [click.Profile {}] }
+    pub texts: Vec<str> = []
+    pub wrong: Vec<Entry> = []
+    pub bad_waits: Vec<BadWait> = []
+    pub powers: hands.Powers = hands.Powers { clicks: true, hears_keys: true, knows_pointer: true, moves_pointer: true, is_wayland: false }
+    pub pulse: Pulse = .Still
+    /// The profile the run began with. Changes since then count from the next start.
+    pub running: click.Profile = click.Profile {}
+    pub settings: Scrolled = Scrolled {}
+    pub names: Scrolled = Scrolled {}
+    /// Whether the list still has to be scrolled to the open profile.
+    pub seeks_open: bool = true
+    pub ear: Ear = .Nothing
+    /// The point that gets the next picked position. Without one, every pick adds a point.
+    pub moving: Option<u64> = .None
+    /// Whether the window has turned away from what is being heard, so that a recording or a new position that still comes in is not wanted.
+    pub has_given_up: bool = false
+    pub recorded: u64 = 0
+    pub note: str = ""
+    /// Whether the note tells of something that went wrong.
+    pub note_is_bad: bool = false
+    /// How often something went wrong, so that the same trouble is told again when it happens again.
+    pub warnings: u64 = 0
+    pub asking: Question = .Nothing
+    pub listed_steps: u64 = LISTED_STEPS
+    pub changed_while_beating: bool = false
+    pub orders: Vec<click.Order> = []
+    pub wants_stop: bool = false
+    /// A start was asked for, and the clicker has not answered yet.
+    pub is_starting: bool = false
+    pub runs_by_hold: bool = false
+    /// Whether the clicker was told that its start key works.
+    pub is_armed: bool = true
+    /// Whether the system asks programs to move less.
+    pub is_calm: bool = false
+    pub cannot_save: bool = false
+    pub was_warned_of_loss: bool = false
+    pub is_dirty: bool = false
+    pub quit: bool = false
+    pub has_tray: bool = false
+    /// Whether the icon can be seen. The window hides only behind an icon that is there.
+    pub tray_is_up: bool = false
+    pub is_hidden: bool = false
+    pub wants_front: bool = false
+}
+
+pub fn State.with(saved: Saved, powers: hands.Powers, note: str) -> State {
+    let s = State { saved: mended(saved), powers, note: note.clone(), note_is_bad: !note.is_empty() }
+    refill(mut s)
+    s.orders.push(.Use(s.profile()))
+    s
+}
+
+pub fn State.profile(s: State) -> click.Profile { s.saved.profiles[s.saved.open].clone() }
+
+/// The profile that tells what happens now: the one that runs, or the open one while nothing runs.
+pub fn State.acting(s: State) -> click.Profile { if s.pulse is .Beating(_) { s.running.clone() } else { s.profile() } }
+
+pub fn State.text_of(s: State, entry: Entry) -> str {
+    for i in 0..ENTRIES.len() { if ENTRIES[i] == entry && i < s.texts.len() { return s.texts[i].clone() } }
+    ""
+}
+
+/// What the wait box of a point shows.
+pub fn State.wait_text(s: State, step: u64) -> str {
+    for bad in s.bad_waits { if bad.step == step { return bad.text.clone() } }
+    off_when_zero(s.profile().route[step].wait_ms)
+}
+
+pub fn State.has_bad_wait(s: State, step: u64) -> bool { s.bad_waits.any({ bad => bad.step == step }) }
+
+/// Whether something typed cannot be used.
+pub fn State.is_wrong(s: State) -> bool { !s.wrong.is_empty() || !s.bad_waits.is_empty() }
+
+/// Why the clicker cannot start now, for the person using it. Empty when it can.
+pub fn State.trouble(s: State) -> str {
+    if !s.wrong.is_empty() { return wrong_text(s.wrong[0]) }
+    if !s.bad_waits.is_empty() { return "The wait at point ${s.bad_waits[0].step + 1} needs a whole number of milliseconds, up to a day." }
+    let p = s.profile()
+    if p.follows_route && !s.powers.moves_pointer { return "This desktop does not let programs move the pointer. Click at the pointer instead." }
+    if !s.powers.clicks { return s.powers.trouble() }
+    if p.follows_route && p.route.is_empty() && !s.powers.knows_pointer { return "Points cannot be added here. Click at the pointer instead." }
+    p.trouble()
+}
+
+priv fn wrong_text(entry: Entry) -> str {
+    match entry {
+        .Amount => "Speed needs a number above 0."
+        .Spread => "Random by up to needs a whole number from 0 to 95."
+        .Hold => "The length of a press needs a whole number from 1 to 95, or nothing."
+        .Scatter => "Spread needs a whole number from 0 to 500."
+        .Clicks => "The click limit needs a whole number, or nothing."
+        .Seconds => "The time limit needs whole seconds, up to a year, or nothing."
+        .Delay => "Wait first needs a number of seconds, up to a day."
+        .Name => ""
+    }
+}
+
+/// Whether `unit` is the time between clicks and not a number of clicks.
+pub fn is_wait_unit(unit: click.Unit) -> bool { unit is .EveryMillisecond | .EverySecond | .EveryMinute | .EveryHour }
+
+/// The same speed written the other way, in the unit that gives the plainest number.
+priv fn rewritten(p: click.Profile, as_wait: bool) -> (f64, click.Unit) {
+    let gap = p.gap_ns()
+    let ways: [(click.Unit, f64); 4] = if as_wait {
+        [(.EveryHour, gap / 3.6e12), (.EveryMinute, gap / 6e10), (.EverySecond, gap / 1e9), (.EveryMillisecond, gap / 1e6)]
+    } else { [(.PerSecond, 1e9 / gap), (.PerMinute, 6e10 / gap), (.PerHour, 3.6e12 / gap), (.PerDay, 8.64e13 / gap)] }
+    for way in ways { if way.1 >= 0.9995 { return ((way.1 * 1000.0).round() / 1000.0, way.0) } }
+    (ways[3].1, ways[3].0)
+}
+
+priv fn tell(mut s: State, note: str) {
+    s.note = note.clone()
+    s.note_is_bad = false
+}
+
+priv fn warn(mut s: State, note: str) {
+    s.note = note.clone()
+    s.note_is_bad = true
+    s.warnings += 1
+}
+
+priv fn off_when_zero(n: u64) -> str { if n == 0 { "" } else { "$n" } }
+
+priv fn text_from(p: click.Profile, entry: Entry) -> str {
+    match entry {
+        .Amount => number_text(p.amount)
+        .Spread => off_when_zero(p.spread_percent.to_u64())
+        .Hold => off_when_zero(p.hold_percent.to_u64())
+        .Scatter => off_when_zero(p.scatter_px.to_u64())
+        .Clicks => off_when_zero(p.click_limit)
+        .Seconds => off_when_zero(p.second_limit)
+        .Delay => if p.delay_ms == 0 { "" } else { number_text(p.delay_ms.to_f64() / 1000.0) }
+        .Name => p.name.clone()
+    }
+}
+
+priv fn refill(mut s: State) {
+    let p = s.profile()
+    s.texts = [text_from(p, e) for e in ENTRIES]
+    s.wrong.clear()
+    s.bad_waits.clear()
+}
+
+/// Changes the open profile, and tells the clicker and the disk.
+priv fn change(mut s: State, edit: (mut click.Profile) -> ()) {
+    let p = s.profile()
+    edit(mut p)
+    let open = s.saved.open
+    if p == s.saved.profiles[open] { return }
+    s.saved.profiles[open] = p.clone()
+    s.is_dirty = true
+    if s.cannot_save {
+        s.was_warned_of_loss = false
+        warn(mut s, NOT_SAVED)
+    } else { tell(mut s, "") }
+    if s.pulse is .Beating(_) { s.changed_while_beating = true }
+    s.orders.push(.Use(p))
+}
+
+/// The whole number in `text`, where nothing counts as zero, when it is between `low` and `high`.
+priv fn whole_in(text: str, low: f64, high: f64) -> Option<u64> {
+    if text.trim().is_empty() { return if low <= 0.0 { .Some(0) } else { .None } }
+    let .Some(digits) = without_groups(text.trim()) else { return .None }
+    let .Some(x) = number_in(digits) else { return .None }
+    if x < low || x > high || x != x.round() { .None } else { .Some(x.to_u64()) }
+}
+
+/// Puts what was typed into the open profile. False when it makes no sense there.
+priv fn take(mut s: State, entry: Entry, text: str) -> bool {
+    match entry {
+        .Name => {
+            let name = shorten(plain(text), NAME_CELLS, .End)
+            if name.is_empty() { return true }
+            let had_changes = s.changed_while_beating
+            change(mut s) { mut p => p.name = name.clone() }
+            s.changed_while_beating = had_changes
+        }
+        .Amount => {
+            let .Some(x) = number_in(text) else { return false }
+            if x <= 0.0 { return false }
+            change(mut s) { mut p => p.amount = x }
+        }
+        .Delay => {
+            let x = if text.trim().is_empty() { 0.0 } else { number_in(text) ?? -1.0 }
+            if x < 0.0 || x > 86_400.0 { return false }
+            change(mut s) { mut p => p.delay_ms = (x * 1000.0).round().to_u64() }
+        }
+        .Spread => {
+            let .Some(n) = whole_in(text, 0.0, 95.0) else { return false }
+            change(mut s) { mut p => p.spread_percent = n.to_u32() }
+        }
+        .Hold => {
+            let .Some(n) = whole_in(text, 0.0, 95.0) else { return false }
+            change(mut s) { mut p => p.hold_percent = n.to_u32() }
+        }
+        .Scatter => {
+            let .Some(n) = whole_in(text, 0.0, 500.0) else { return false }
+            change(mut s) { mut p => p.scatter_px = n.to_u32() }
+        }
+        .Clicks => {
+            let .Some(n) = whole_in(text, 0.0, 1e12) else { return false }
+            change(mut s) { mut p => p.click_limit = n }
+        }
+        .Seconds => {
+            let .Some(n) = whole_in(text, 0.0, click.LONGEST_RUN_SECONDS.to_f64()) else { return false }
+            change(mut s) { mut p => p.second_limit = n }
+        }
+    }
+    true
+}
+
+/// Takes the wait typed for a point, or remembers that it makes no sense.
+priv fn take_wait(mut s: State, step: u64, text: str) {
+    if step >= s.profile().route.len() { return }
+    s.bad_waits.retain { bad => bad.step != step }
+    if whole_in(text, 0.0, click.LONGEST_WAIT_MS.to_f64()) is .Some(ms) {
+        change(mut s) { mut p => p.route[step].wait_ms = ms }
+    } else { s.bad_waits.push(BadWait { step, text: text.clone() }) }
+}
+
+/// The key after `key` when somebody clicks through them: the mouse buttons, then `chosen` when that is a key.
+priv fn key_after(key: click.Key, chosen: click.Key) -> click.Key {
+    for i in 0..MOUSE_BUTTONS.len() {
+        if MOUSE_BUTTONS[i].0 != key { continue }
+        if i + 1 < MOUSE_BUTTONS.len() { return MOUSE_BUTTONS[i + 1].0 }
+        return if chosen.is_mouse() { click.LEFT } else { chosen }
+    }
+    click.LEFT
+}
+
+/// Whether the window itself has to hear the key it waits for, because the desktop tells the clicker only of the start key.
+pub fn State.hears_in_window(s: State) -> bool { !s.powers.hears_any_key && s.ear is .StartKey | .ClickedKey }
+
+priv fn listen(mut s: State, ear: Ear, move order: click.Order) {
+    if s.pulse is .Beating(_) || s.ear != .Nothing { return }
+    s.ear = ear
+    s.recorded = 0
+    s.has_given_up = false
+    tell(mut s, "")
+    if !s.hears_in_window() { s.orders.push(move order) }
+}
+
+priv fn hear(mut s: State, news: click.News) {
+    match news {
+        .Started { by_hold } => {
+            s.pulse = .Beating(click.Tally {})
+            s.running = s.profile()
+            s.asking = .Nothing
+            s.changed_while_beating = false
+            s.is_starting = false
+            s.runs_by_hold = by_hold
+            tell(mut s, "")
+        }
+        .Running(t) => s.pulse = .Beating(t)
+        .Ended(r) => {
+            s.pulse = .Still
+            if r.end.is_failure() { warn(mut s, outcome_text(r, s.running, s.powers)) } else { tell(mut s, report_text(r, s.running)) }
+            s.is_starting = false
+            s.saved.lifetime_clicks += r.tally.clicks
+            s.is_dirty = s.is_dirty || r.tally.clicks > 0
+        }
+        .LeftOut(why) => {
+            s.is_starting = false
+            match why {
+                .Stuck(key) => warn(mut s, "Nothing starts yet. ${stuck_text(key)}")
+                .Elsewhere => warn(mut s, "Bloodclicker is already clicking from a terminal. Stop that first.")
+                .NotReady => if s.is_hidden { warn(mut s, "Bloodclicker cannot start. Open it to see why.") }
+                .TooSoon => {}
+            }
+        }
+        .HeardChord(heard) => {
+            s.ear = .Nothing
+            if heard is .Some(c) && !s.has_given_up { change(mut s) { mut p => p.start = c } }
+        }
+        .HeardKey(heard) => {
+            s.ear = .Nothing
+            if heard is .Some(k) && !s.has_given_up { change(mut s) { mut p => p.key = k } }
+        }
+        .Picked(at) => if s.moving is .Some(ix) {
+            if !s.has_given_up { change(mut s) { mut p => if ix < p.route.len() { p.route[ix] = click.Step { x: at.x, y: at.y, ..p.route[ix] } } } }
+            give_up(mut s)
+        } else if !s.has_given_up { change(mut s) { mut p =>
+            if p.route.len() < click.LONGEST_ROUTE { p.route.push(click.Step { x: at.x, y: at.y, key: p.key }) }
+        } }
+        .PickingDone => {
+            s.ear = .Nothing
+            s.moving = .None
+        }
+        .Recording(n) => s.recorded = n
+        .Recorded(route) => {
+            s.ear = .Nothing
+            if route.is_empty() || s.has_given_up {
+                let what = if s.recorded == 0 { "Nothing was recorded." } else { "The recording was thrown away." }
+                tell(mut s, if s.profile().route.is_empty() { what } else { "$what Your points are as they were." })
+            } else {
+                s.bad_waits.clear()
+                change(mut s) { mut p => p.route = route.clone(); p.uses_route_waits = true }
+            }
+        }
+    }
+}
+
+priv fn add_profile(mut s: State) {
+    if s.ear != .Nothing { return }
+    if s.saved.profiles.len() >= MOST_PROFILES { warn(mut s, "That is as many profiles as fit. Delete one first."); return }
+    let names = [p.name.clone() for p in s.saved.profiles]
+    let n: u64 = names.len() + 1
+    while names.contains("Profile $n") { n += 1 }
+    s.saved.profiles.push(click.Profile { name: "Profile $n", ..s.profile() })
+    open_profile(mut s, s.saved.profiles.len() - 1)
+}
+
+priv fn open_profile(mut s: State, ix: u64) {
+    if ix >= s.saved.profiles.len() || s.pulse is .Beating(_) || s.ear != .Nothing { return }
+    s.saved.open = ix
+    s.seeks_open = true
+    s.listed_steps = LISTED_STEPS
+    s.is_dirty = true
+    tell(mut s, "")
+    refill(mut s)
+    s.orders.push(.Use(s.profile()))
+}
+
+priv fn remove_profile(mut s: State) {
+    if s.saved.profiles.len() < 2 || s.pulse is .Beating(_) || s.ear != .Nothing { return }
+    let gone = s.saved.open
+    s.saved.profiles = [s.saved.profiles[i].clone() for i in 0..s.saved.profiles.len() if i != gone]
+    open_profile(mut s, std.num.min(s.saved.open, s.saved.profiles.len() - 1))
+}
+
+/// Ends the listening, if there is any, and keeps everything as it was.
+priv fn give_up(mut s: State) {
+    if s.ear == .Nothing { return }
+    if s.hears_in_window() { s.ear = .Nothing; return }
+    s.has_given_up = true
+    s.wants_stop = true
+}
+
+priv fn leave(mut s: State) {
+    give_up(mut s)
+    s.wants_stop = true
+    s.quit = true
+}
+
+priv fn come_forward(mut s: State) {
+    if s.is_hidden {
+        s.settings = Scrolled {}
+        s.names = Scrolled {}
+        s.seeks_open = true
+    }
+    s.is_hidden = false
+    s.wants_front = true
+}
+
+priv const NOT_SAVED: str = "Your changes cannot be saved right now. Bloodclicker keeps trying."
+
+/// Takes note of whether the settings reached the disk.
+pub fn State.saved_to_disk(mut s: State, worked: bool) {
+    s.is_dirty = !worked
+    if worked { s.was_warned_of_loss = false } else if !s.cannot_save { warn(mut s, NOT_SAVED) }
+    if worked && s.cannot_save { tell(mut s, "Your changes are saved now.") }
+    s.cannot_save = !worked
+}
+
+/// Says once that nothing can be kept, because the settings file must not be written over.
+pub fn State.cannot_keep(mut s: State) {
+    s.is_dirty = false
+    if s.was_warned_of_loss { return }
+    s.was_warned_of_loss = true
+    warn(mut s, "Your changes work now, but they cannot be saved this time.")
+}
+
+pub fn update(mut s: State, move msg: Msg) {
+    if !(msg is .Heard(_) | .Asked(_)) { s.asking = .Nothing }
+    match msg {
+        .Typed { entry, text } => {
+            for i in 0..ENTRIES.len() { if ENTRIES[i] == entry { s.texts[i] = text.clone() } }
+            s.wrong.retain { e => e != entry }
+            if !take(mut s, entry, text) { s.wrong.push(entry) }
+        }
+        .WaitTyped { step, text } => take_wait(mut s, step, text)
+        .TurnStepKey(ix) => change(mut s) { mut p => if ix < p.route.len() { p.route[ix].key = key_after(p.route[ix].key, p.key) } }
+        .PickUnit(unit) => change(mut s) { mut p => p.unit = unit }
+        .SetAsWait(on) => if on != is_wait_unit(s.profile().unit) {
+            let (amount, unit) = rewritten(s.profile(), on)
+            change(mut s) { mut p => p.amount = amount; p.unit = unit }
+            refill(mut s)
+        }
+        .PickKey(key) => change(mut s) { mut p => p.key = key }
+        .PickTaps(n) => change(mut s) { mut p => p.taps = n }
+        .PickFeel(feel) => change(mut s) { mut p => p.feel = feel }
+        .PickTrigger(trigger) => change(mut s) { mut p => p.trigger = trigger }
+        .FollowRoute(on) => {
+            change(mut s) { mut p => p.follows_route = on }
+            refill(mut s)
+        }
+        .UseRouteWaits(on) => {
+            change(mut s) { mut p => p.uses_route_waits = on }
+            refill(mut s)
+        }
+        .ShowMoreSteps => s.listed_steps = std.num.min(s.listed_steps + LISTED_STEPS, MOST_LISTED_STEPS)
+        .ToggleCorner => change(mut s) { mut p => p.corner_px = if p.corner_px > 0 { 0 } else { CORNER_PX } }
+        .ToggleEdge => change(mut s) { mut p => p.edge_px = if p.edge_px > 0 { 0 } else { EDGE_PX } }
+        .ToggleMoved => change(mut s) { mut p => p.stops_when_moved = !p.stops_when_moved }
+        .ToggleTray => { s.saved.stays_in_tray = !s.saved.stays_in_tray; s.is_dirty = true }
+        .HearStartKey => listen(mut s, .StartKey, .HearChord)
+        .HearClickedKey => listen(mut s, .ClickedKey, .HearKey)
+        .PickPoints => listen(mut s, .Points, .PickPoints)
+        .PickAgain(ix) => if ix < s.profile().route.len() && s.pulse == .Still && s.ear == .Nothing {
+            s.moving = .Some(ix)
+            listen(mut s, .Points, .PickPoints)
+        }
+        .Record => listen(mut s, .Clicks, .Record)
+        .GiveUp => give_up(mut s)
+        .StopListening => if s.moving.is_some() || s.ear is .StartKey | .ClickedKey { give_up(mut s) } else if s.ear != .Nothing { s.wants_stop = true }
+        .KeyTyped(chord) => if s.hears_in_window() {
+            hear(mut s, if s.ear == .StartKey { .HeardChord(.Some(chord)) } else { .HeardKey(.Some(chord.key)) })
+        }
+        .RemoveStep(ix) => if s.ear == .Nothing {
+            change(mut s) { mut p => p.route = [p.route[i] for i in 0..p.route.len() if i != ix] }
+            s.bad_waits = [BadWait { step: if bad.step > ix { bad.step - 1 } else { bad.step }, text: bad.text.clone() } for bad in s.bad_waits if bad.step != ix]
+        }
+        .AskToClear => s.asking = .ClearRoute
+        .KeepIt => {}
+        .ClearRoute => {
+            s.bad_waits.clear()
+            change(mut s) { mut p => p.route.clear() }
+        }
+        .Go => if s.pulse is .Beating(_) { s.wants_stop = true } else if s.ear == .Nothing && !s.is_starting && s.trouble().is_empty() {
+            s.is_starting = true
+            s.orders.push(.Start)
+        }
+        .OpenProfile(ix) => open_profile(mut s, ix)
+        .AddProfile => add_profile(mut s)
+        .AskToRemove => if s.saved.profiles.len() > 1 { s.asking = .RemoveProfile }
+        .RemoveProfile => remove_profile(mut s)
+        .Heard(news) => hear(mut s, news)
+        .GoBack => if s.ear != .Nothing { give_up(mut s) } else if s.pulse is .Beating(_) { s.wants_stop = true }
+        .Closing => if s.saved.stays_in_tray && s.tray_is_up {
+            give_up(mut s)
+            s.is_hidden = true
+        } else if s.cannot_save && s.is_dirty && !s.was_warned_of_loss {
+            give_up(mut s)
+            s.was_warned_of_loss = true
+            warn(mut s, "Your changes could not be saved. Close again to quit without them.")
+        } else { leave(mut s) }
+        .Asked(.Open) => come_forward(mut s)
+        .Asked(.Go) => {
+            if !(s.pulse is .Beating(_)) && !s.trouble().is_empty() { come_forward(mut s) }
+            update(mut s, .Go)
+        }
+        .Asked(.Quit) => leave(mut s)
+    }
+    if s.is_wrong() == s.is_armed {
+        s.is_armed = !s.is_wrong()
+        s.orders.push(.Arm(s.is_armed))
+    }
+}

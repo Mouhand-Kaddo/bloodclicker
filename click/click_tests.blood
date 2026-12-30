@@ -1,0 +1,802 @@
+namespace click
+
+/// A key someone holds down for a while.
+@derive(Copy)
+priv struct Press { key: Key, from_ns: u64, to_ns: u64 }
+
+/// A hand that moves the pointer on and on for a while.
+@derive(Copy)
+priv struct Sweep { px: i32, from_ns: u64, to_ns: u64 }
+
+/// A mouse that exists only in memory. Each call can move time, press a key or shift the pointer.
+priv struct Bench {
+    now: u64 = 0
+    sent: Vec<(u64, Stroke)> = []
+    /// Where the pointer was each time a button went down.
+    pressed_at: Vec<Spot> = []
+    moves: Vec<Spot> = []
+    at: Spot = Spot { x: 500, y: 500 }
+    presses: Vec<Press> = []
+    sweeps: Option<Sweep> = .None
+    screens: Vec<Area> = [Area { left: -1920, top: 0, right: 1920, bottom: 1080 }]
+    nudged_at: u64 = std.u64.MAX
+    drag_at: u64 = std.u64.MAX
+    drag_to: Spot = Spot { x: 0, y: 0 }
+    over_self_until: u64 = 0
+    /// Where this program's window is. Without it, the window is everywhere.
+    own_window: Option<Area> = .None
+    /// Until when keys go to this program.
+    focus_until: u64 = 0
+    shift_renames: Vec<Press> = []
+    refuses_after: u64 = std.u64.MAX
+    /// How many releases in a row the system refuses.
+    refused_ups: u64 = 0
+    /// Whether the system takes only the first of several strokes.
+    splits_batches: bool = false
+    oversleeps_ns: u64 = 0
+}
+
+priv shareable service Lab {
+    fn with(change: (mut Bench) -> ());
+}
+
+priv layer Lab.Desk(move bench: Bench): Lab {
+    let kept: std.sync.Mutex<Bench> = std.sync.Mutex.new(move bench)
+    fn with(change: (mut Bench) -> ()) { kept.with { mut b => change(mut b) } }
+}
+
+priv layer FakeHands: Hands needs { Lab } {
+    fn send(strokes: [Stroke]) -> u64 {
+        let took: u64 = 0
+        Lab.with { mut b =>
+            if b.sent.len() < b.refuses_after {
+                for s in strokes {
+                    if !s.down && b.refused_ups > 0 { b.refused_ups -= 1; break }
+                    b.sent.push((b.now, s))
+                    if s.down { b.pressed_at.push(b.at) }
+                    took += 1
+                    if b.splits_batches { break }
+                }
+            }
+        }
+        took
+    }
+    fn move_to(spot: Spot) -> bool {
+        Lab.with { mut b =>
+            if is_on_screen(b.screens, spot) { b.at = spot }
+            b.moves.push(spot)
+        }
+        true
+    }
+    fn pointer() -> Option<Spot> {
+        let at = Spot { x: 0, y: 0 }
+        Lab.with { mut b => at = if b.now >= b.drag_at { b.drag_to } else { b.at } }
+        .Some(at)
+    }
+    fn is_down(key: Key) -> bool {
+        let down = false
+        Lab.with { mut b =>
+            for e in b.sent { if e.1.key == key { down = e.1.down } }
+            down = down || b.presses.any({ p => p.key == key && b.now >= p.from_ns && b.now < p.to_ns })
+        }
+        down
+    }
+    fn screens() -> Vec<Area> {
+        let all: Vec<Area> = []
+        Lab.with { mut b => all = b.screens.clone() }
+        all
+    }
+    fn is_over_self() -> bool {
+        let over = false
+        Lab.with { mut b => over = b.now < b.over_self_until && (if b.own_window is .Some(a) { a.contains(b.at) } else { true }) }
+        over
+    }
+    fn covers(spot: Spot) -> Option<bool> {
+        let own: Option<bool> = .None
+        Lab.with { mut b => if b.own_window is .Some(a) { own = .Some(b.now < b.over_self_until && a.contains(spot)) } }
+        own
+    }
+    fn has_focus() -> bool {
+        let own = false
+        Lab.with { mut b => own = b.now < b.focus_until }
+        own
+    }
+    fn is_down_by_other_name(key: Key) -> bool {
+        let down = false
+        Lab.with { mut b => down = b.shift_renames.any({ p => p.key == key && b.now >= p.from_ns && b.now < p.to_ns }) }
+        down
+    }
+    fn was_nudged() -> bool {
+        let due = false
+        Lab.with { mut b =>
+            due = b.now >= b.nudged_at
+            if due { b.nudged_at = std.u64.MAX }
+        }
+        due
+    }
+}
+
+priv layer FakeClock: std.sys.Clock needs { Lab } {
+    fn now() -> u64 {
+        let t: u64 = 0
+        Lab.with { mut b => b.now += 1_000; t = b.now }
+        t
+    }
+    fn wall() -> std.time.Timestamp { std.time.Timestamp { ns: 0 } }
+    fn zone_offset(t: std.time.Timestamp) -> i64 fails { std.sys.IoError } { 0 }
+    fn sleep(d: std.time.Duration) {
+        Lab.with { mut b =>
+            let slept = d.ns.to_u64() + b.oversleeps_ns
+            b.now += slept
+            if b.sweeps is .Some(hand) {
+                if b.now >= hand.from_ns && b.now < hand.to_ns { b.at.x = (b.at.x + hand.px * (slept / 100_000).to_i32() / 10) % 1900 }
+            }
+        }
+    }
+}
+
+priv const MS: u64 = 1_000_000
+priv const RIGHT_CTRL: Key = Key { code: 97 }
+priv const LEFT_SHIFT: Key = Key { code: 42 }
+
+priv fn trial(p: Profile, move bench: Bench, by_hold: bool) -> (Report, Bench) { trial_with(p, move bench, by_hold, { _ => () }) }
+
+/// A trial in which `each_look` can change the bench whenever the run looks for a reason to stop.
+priv fn trial_with(p: Profile, move bench: Bench, by_hold: bool, each_look: (mut Bench) -> ()) -> (Report, Bench) {
+    let seen = Bench {}
+    let report = Report { end: .Refused, tally: Tally {} }
+    provide { Lab.Desk(move bench), FakeHands, FakeClock } {
+        report = run(p, 7, by_hold, { => Lab.with { mut b => each_look(mut b) }; false }, { _ => () })
+        Lab.with { mut b => seen = b.clone() }
+    }
+    (report, seen)
+}
+
+priv fn downs(b: Bench) -> Vec<u64> { [e.0 for e in b.sent if e.1.down] }
+
+priv fn all_let_go(b: Bench) -> bool {
+    let held: i64 = 0
+    for e in b.sent { held += if e.1.down { 1 } else { -1 } }
+    held == 0
+}
+
+test "the count limit is exact and every press is let go" {
+    let (report, b) = trial(Profile { click_limit: 25 }, Bench {}, false)
+    assert report.end == .Clicks && report.tally.clicks == 25
+    assert downs(b).len() == 25 && all_let_go(b)
+}
+
+test "late wake-ups never add up" {
+    let (_, b) = trial(Profile { amount: 100.0, click_limit: 1001 }, Bench { oversleeps_ns: 900_000 }, false)
+    let at = downs(b)
+    let took = at[1000] - at[0]
+    assert took > 9_995 * MS && took < 10_005 * MS
+}
+
+test "the time limit ends a run" {
+    let (report, b) = trial(Profile { amount: 1.0, second_limit: 5 }, Bench {}, false)
+    assert report.end == .Time && downs(b).len() == 5 && all_let_go(b)
+}
+
+test "the hold share decides how long the button stays down" {
+    let (_, b) = trial(Profile { amount: 10.0, hold_percent: 80, click_limit: 1 }, Bench {}, false)
+    let held = b.sent[1].0 - b.sent[0].0
+    assert held >= 80 * MS && held < 85 * MS
+}
+
+test "a slow click is a short press unless a hold share is set" {
+    let (_, short) = trial(Profile { amount: 1.0, unit: .PerMinute, click_limit: 1 }, Bench {}, false)
+    let held = short.sent[1].0 - short.sent[0].0
+    assert held >= 100 * MS && held < 105 * MS
+    let (_, long) = trial(Profile { amount: 1.0, unit: .PerMinute, hold_percent: 50, click_limit: 1 }, Bench {}, false)
+    assert long.sent[1].0 - long.sent[0].0 >= 30_000 * MS
+}
+
+test "a triple click is three quick taps inside one click" {
+    let (report, b) = trial(Profile { taps: 3, amount: 1.0, click_limit: 2 }, Bench {}, false)
+    let at = downs(b)
+    assert report.tally.clicks == 2 && at.len() == 6
+    assert at[2] - at[0] < 130 * MS && at[3] - at[0] > 990 * MS
+}
+
+test "the start key stops a toggled run" {
+    let (report, b) = trial(Profile {}, Bench { presses: [Press { key: F6, from_ns: 1000 * MS, to_ns: 1100 * MS }] }, false)
+    assert report.end == .StartKey && b.now < 1010 * MS && all_let_go(b)
+}
+
+test "a held run ends when the key is let go" {
+    let (report, b) = trial(Profile { trigger: .Hold }, Bench { presses: [Press { key: F6, from_ns: 0, to_ns: 700 * MS }] }, true)
+    assert report.end == .StartKey && b.now >= 700 * MS && b.now < 710 * MS && all_let_go(b)
+}
+
+test "still holding the key that started a toggled run does not stop it" {
+    let (report, _) = trial(Profile { click_limit: 20 }, Bench { presses: [Press { key: F6, from_ns: 0, to_ns: 300 * MS }] }, false)
+    assert report.end == .Clicks
+}
+
+test "corners, edges and a moved mouse stop the run" {
+    let wild = Bench { drag_at: 200 * MS, drag_to: Spot { x: 1919, y: 2 } }
+    let (corner, _) = trial(Profile { corner_px: 20 }, wild.clone(), false)
+    assert corner.end == .Corner
+    let (edge, _) = trial(Profile { edge_px: 20 }, Bench { drag_to: Spot { x: -1915, y: 500 }, ..wild.clone() }, false)
+    assert edge.end == .Edge
+    let (moved, _) = trial(Profile { stops_when_moved: true }, Bench { drag_to: Spot { x: 560, y: 500 }, ..wild.clone() }, false)
+    assert moved.end == .Moved
+    let (still, _) = trial(Profile { click_limit: 30 }, move wild, false)
+    assert still.end == .Clicks
+}
+
+test "nothing is clicked while the pointer is over the clicker itself" {
+    let (report, b) = trial(Profile { click_limit: 3 }, Bench { over_self_until: 900 * MS }, false)
+    assert report.end == .Clicks && downs(b)[0] >= 900 * MS
+}
+
+test "a refusal by the system is reported, not ignored" {
+    let (report, _) = trial(Profile {}, Bench { refuses_after: 4 }, false)
+    assert report.end == .Refused && report.tally.clicks == 2
+}
+
+test "a route visits its points in order, with their own keys and waits" {
+    let route: Vec<Step> = [Step { x: 10, y: 20, wait_ms: 100 }, Step { x: 30, y: 40, key: RIGHT, wait_ms: 300 }]
+    let (_, b) = trial(Profile { follows_route: true, route, click_limit: 4 }, Bench {}, false)
+    assert b.moves == [Spot { x: 10, y: 20 }, Spot { x: 30, y: 40 }, Spot { x: 10, y: 20 }, Spot { x: 30, y: 40 }]
+    assert b.sent[0].1.key == LEFT && b.sent[2].1.key == RIGHT
+    let at = downs(b)
+    assert at[1] - at[0] >= 99 * MS && at[1] - at[0] <= 101 * MS && at[2] - at[1] >= 299 * MS && at[2] - at[1] <= 301 * MS
+}
+
+test "a start delay clicks nothing until it is over" {
+    let (_, b) = trial(Profile { delay_ms: 2000, click_limit: 1 }, Bench {}, false)
+    assert downs(b)[0] >= 2000 * MS
+}
+
+test "variation keeps the average and stays in its range" (seed: u64) {
+    for feel in [Feel.Even, Feel.Human] {
+        let r = Rhythm.new(Profile { spread_percent: 40, feel }, seed)
+        let total: u64 = 0
+        for _ in 0..4000 {
+            let gap = r.vary(1_000_000.0)
+            assert gap >= 599_999 && gap <= 1_400_001
+            total += gap
+        }
+        assert total > 3_800_000_000 && total < 4_200_000_000
+    }
+}
+
+test "scatter stays inside its circle" (seed: u64) {
+    let r = Rhythm.new(Profile {}, seed)
+    for _ in 0..200 {
+        let (x, y) = r.scatter(9)
+        assert x * x + y * y <= 100
+    }
+}
+
+test "speeds mean what they say" {
+    assert gap_ns(20.0, .PerSecond) == 50_000_000.0
+    assert gap_ns(50.0, .EveryMillisecond) == gap_ns(20.0, .PerSecond)
+    assert gap_ns(1440.0, .PerDay) == gap_ns(1.0, .EveryMinute)
+    assert gap_ns(9_999_999.0, .PerSecond) == 100_000.0
+    assert gap_ns(0.0, .PerSecond) == gap_ns(std.f64.NAN, .PerSecond)
+}
+
+test "keys are found by the names people type" {
+    assert key_named("left") == .Some(LEFT) && key_named("f6") == .Some(F6) && key_named("PageDown") == .Some(Key { code: 109 })
+    assert key_named("numpad-5") == .Some(Key { code: 76 }) && key_named("nonsense").is_none() && key_named("").is_none()
+    assert chord_named("ctrl+shift+f6") == .Some(Chord { key: F6, mods: Mods { ctrl: true, shift: true } })
+    assert chord_named("banana+f6").is_none() && chord_named("+").is_none()
+    for row in KEYS { assert key_named(row.name) == .Some(Key { code: row.code }) }
+}
+
+test "a profile that would stop itself or never click is refused with a reason" {
+    assert Profile {}.trouble() == ""
+    assert Profile { key: F6 }.trouble().contains("F6")
+    assert Profile { follows_route: true }.trouble().contains("point")
+    assert !Profile { follows_route: true, route: [Step { x: 1, y: 1, key: Key { code: 9999 } }] }.trouble().is_empty()
+    assert !Profile { amount: 0.0 }.trouble().is_empty()
+    assert !Profile { start: Chord { key: LEFT }, key: RIGHT }.trouble().is_empty()
+    let with_ctrl = Chord { key: F6, mods: Mods { ctrl: true } }
+    assert Profile { key: RIGHT_CTRL, start: with_ctrl }.trouble().contains("Right ctrl")
+    assert Profile { follows_route: true, route: [Step { x: 1, y: 1, key: RIGHT_CTRL }], start: with_ctrl }.trouble().contains("Ctrl + F6")
+    assert Profile { key: LEFT_SHIFT, start: with_ctrl }.trouble().is_empty()
+}
+
+test "a profile survives being saved, and an older one gets the defaults" {
+    let p = Profile { name: "Ünïcode \u{1FA78}", amount: 12.5, unit: .PerMinute, route: [Step { x: -4, y: 9 }], start: Chord { key: BACK, mods: Mods { alt: true } } }
+    assert std.json.decode<Profile>(std.json.encode(p))? == p
+    assert std.json.decode<Profile>("{\"name\":\"Old\"}")? == Profile { name: "Old" }
+}
+
+test "wild numbers in a saved profile are brought into range" {
+    let p = Profile { taps: 0, hold_percent: 900, spread_percent: 900, scatter_px: 4_000_000_000, second_limit: std.u64.MAX }.tidied()
+    assert p.taps == 1 && p.hold_percent == 95 && p.spread_percent == 95 && p.scatter_px == 500 && p.second_limit == LONGEST_RUN_SECONDS
+}
+
+test "a point under the clicker's own window is clicked at its place once the window is gone" {
+    let route: Vec<Step> = [Step { x: 100, y: 100, wait_ms: 1000 }]
+    let (report, b) = trial_with(Profile { follows_route: true, route, click_limit: 1 }, Bench { over_self_until: 900 * MS }, false) { mut b =>
+        if b.now > 500 * MS && b.now < 900 * MS { b.at = Spot { x: 777, y: 777 } }
+    }
+    assert report.end == .Clicks && downs(b)[0] >= 900 * MS && b.at == Spot { x: 100, y: 100 }
+}
+
+test "a fast route never clicks the clicker's own window" {
+    let route: Vec<Step> = [Step { x: 100, y: 100 }, Step { x: 900, y: 900 }]
+    let window = Area { left: 850, top: 850, right: 950, bottom: 950 }
+    let p = Profile { follows_route: true, uses_route_waits: false, amount: 1000.0, route, click_limit: 2 }
+    let (report, b) = trial(p, Bench { over_self_until: 5_000 * MS, own_window: .Some(window) }, false)
+    assert report.end == .Clicks && downs(b)[0] < 10 * MS && downs(b)[1] >= 5_000 * MS
+}
+
+test "taking the pointer off the clicker's own window does not count as moving the mouse" {
+    let (report, b) = trial_with(Profile { stops_when_moved: true, click_limit: 3 }, Bench { over_self_until: 900 * MS }, false) { mut b =>
+        if b.now > 500 * MS && b.now < 1_400 * MS { b.at = Spot { x: (b.now / MS).to_i32(), y: 500 } }
+    }
+    assert report.end == .Clicks && downs(b)[0] >= 1_400 * MS
+    let (later, _) = trial(Profile { stops_when_moved: true }, Bench { over_self_until: 900 * MS, drag_at: 2_000 * MS }, false)
+    assert later.end == .Moved && later.tally.clicks > 0
+}
+
+test "waiting over the clicker's own window counts neither for the speed nor for the time limit" {
+    let (paced, _) = trial(Profile { amount: 10.0, click_limit: 11 }, Bench { over_self_until: 5_000 * MS }, false)
+    assert paced.tally.elapsed_ns >= 1_000 * MS && paced.tally.elapsed_ns < 1_100 * MS
+    let (timed, b) = trial(Profile { amount: 10.0, second_limit: 2 }, Bench { over_self_until: 5_000 * MS }, false)
+    assert timed.end == .Time && timed.tally.clicks == 20 && b.now >= 7_000 * MS && b.now < 7_100 * MS
+}
+
+test "the start key stops a run whatever else is held down" {
+    let start = Chord { key: F6, mods: Mods { ctrl: true } }
+    let pressed: Vec<Press> = [Press { key: RIGHT_CTRL, from_ns: 1_000 * MS, to_ns: 1_100 * MS }, Press { key: F6, from_ns: 1_050 * MS, to_ns: 1_100 * MS }]
+    let (by_clicker, b) = trial(Profile { key: LEFT_SHIFT, amount: 1.0, hold_percent: 95, start }, Bench { presses: pressed.clone() }, false)
+    assert by_clicker.end == .StartKey && b.now < 1_060 * MS && all_let_go(b)
+    pressed.push(Press { key: LEFT_SHIFT, from_ns: 0, to_ns: 9_000 * MS })
+    let (by_user, _) = trial(Profile { start }, Bench { presses: move pressed }, false)
+    assert by_user.end == .StartKey
+    let (alone, _) = trial(Profile { start, click_limit: 40 }, Bench { presses: [Press { key: F6, from_ns: 1_000 * MS, to_ns: 1_100 * MS }] }, false)
+    assert alone.end == .Clicks
+}
+
+test "a refused release is tried again until the button is up" {
+    let (slow, one) = trial(Profile { click_limit: 3 }, Bench { refused_ups: 4 }, false)
+    assert slow.end == .Clicks && all_let_go(one)
+    let (fast, two) = trial(Profile { amount: 10_000.0, click_limit: 3 }, Bench { refused_ups: 4 }, false)
+    assert fast.end == .Clicks && all_let_go(two)
+    let (halved, three) = trial(Profile { amount: 10_000.0, click_limit: 3 }, Bench { splits_batches: true }, false)
+    assert halved.end == .Clicks && downs(three).len() == 3 && all_let_go(three)
+    let stop: Vec<Press> = [Press { key: F6, from_ns: 1_010 * MS, to_ns: 1_100 * MS }]
+    let (stopped, four) = trial_with(Profile { amount: 1.0, hold_percent: 90 }, Bench { presses: stop }, false) { mut b => if b.now > 1_005 * MS && b.now < 1_012 * MS { b.refused_ups = 4 } }
+    assert stopped.end == .StartKey && all_let_go(four)
+}
+
+test "a release that stays refused ends the run after a few seconds" {
+    let (report, b) = trial(Profile {}, Bench { refused_ups: std.u64.MAX }, false)
+    assert report.end == .Refused && report.tally.clicks == 0 && b.now >= 5_000 * MS && b.now < 6_000 * MS
+}
+
+test "a point on no screen is refused before anything is clicked" {
+    let route: Vec<Step> = [Step { x: -1920, y: 0 }, Step { x: 1920, y: 5 }]
+    let (report, b) = trial(Profile { follows_route: true, route, delay_ms: 2_000 }, Bench {}, false)
+    assert report.end == .OffScreen { number: 2, at: Spot { x: 1920, y: 5 } } && b.sent.is_empty() && b.moves.is_empty() && b.now < MS
+}
+
+test "scatter near an edge stays on the screen" {
+    let p = Profile { follows_route: true, uses_route_waits: false, route: [Step { x: 1919, y: 0 }], scatter_px: 300, stops_when_moved: true, click_limit: 50 }
+    let (report, b) = trial(p, Bench {}, false)
+    assert report.end == .Clicks && b.moves.all({ m => m.x < 1920 && m.y >= 0 })
+}
+
+priv const PLENTY_NS: u64 = 10_000 * MS
+
+/// What serving `orders` told the window, in order. It stops after the news that `is_enough`, or when none comes for `patience_ns` of real time.
+priv fn told_by(move given: Vec<Order>, move bench: Bench, patience_ns: u64, is_enough: (News) -> bool) -> Vec<News> needs { std.tasks.Tasks } {
+    let told: Vec<News> = []
+    let orders = std.sync.Channel.unbounded<Order>()
+    let stops = std.sync.Channel.unbounded<bool>()
+    let news = std.sync.Channel.unbounded<News>()
+    for order in move given { let _ = orders.try_send(move order) }
+    provide { Lab.Desk(move bench), FakeHands, FakeClock } {
+        scope {
+            let serving = fork { serve(orders, stops, news, { => false }) }
+            while news.recv_timeout(patience_ns) is .Ok(said) {
+                told.push(said.clone())
+                if is_enough(said) { break }
+            }
+            orders.close()
+            std.tasks.Task.join_ok(move serving)
+        }
+    }
+    while news.try_recv() is .Ok(said) { told.push(said.clone()) }
+    std.sync.Channel.release(move orders)
+    std.sync.Channel.release(move stops)
+    std.sync.Channel.release(move news)
+    told
+}
+
+priv fn starts(told: Vec<News>) -> u64 { told.filter({ n => n is .Started { .. } }).len() }
+
+test "pressing the start button twice gives one run, and settings changed during it still arrive" {
+    provide { std.sys.Threads = std.sys.Threads.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let told = told_by([.Use(Profile { click_limit: 3 }), .Start, .Start, .Use(Profile { start: Chord { key: BACK } }), .Start, .HearKey], Bench {
+            presses: [Press { key: RIGHT_CTRL, from_ns: 0, to_ns: std.u64.MAX }, Press { key: MIDDLE, from_ns: 4_000 * MS, to_ns: std.u64.MAX }]
+        }, PLENTY_NS) { n => n is .HeardKey(_) }
+        assert starts(told) == 1 && told[told.len() - 1] == .HeardKey(.Some(MIDDLE))
+    }
+}
+
+test "a nudge starts a profile that clicks while the key is held as a normal run" {
+    provide { std.sys.Threads = std.sys.Threads.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let told = told_by([.Use(Profile { click_limit: 3, trigger: .Hold })], Bench { nudged_at: 0 }, PLENTY_NS) { n => n is .Ended(_) }
+        assert told[0] == .Started { by_hold: false }
+        assert told[told.len() - 1] is .Ended(r) && r.end == .Clicks && r.tally.clicks == 3
+    }
+}
+
+test "the start key and nudges are ignored while the window has them turned off" {
+    provide { std.sys.Threads = std.sys.Threads.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let told = told_by([.Arm(false)], Bench { nudged_at: 0 }, 200 * MS) { _ => false }
+        assert told == [.LeftOut(.NotReady)]
+    }
+}
+
+test "a new start key is heard with its modifiers, and Escape gives up" {
+    provide { Lab.Desk(Bench { presses: [Press { key: RIGHT_CTRL, from_ns: 50 * MS, to_ns: 300 * MS }, Press { key: BACK, from_ns: 100 * MS, to_ns: 300 * MS }] }), FakeHands, FakeClock } {
+        assert hear_chord({ => false }) == .Some(Chord { key: BACK, mods: Mods { ctrl: true } })
+    }
+    provide { Lab.Desk(Bench { presses: [Press { key: BACK, from_ns: 0, to_ns: 900 * MS }, Press { key: ESCAPE, from_ns: 100 * MS, to_ns: 300 * MS }] }), FakeHands, FakeClock } {
+        assert hear_chord({ => false }).is_none()
+        assert hear_chord({ => true }).is_none()
+    }
+}
+
+test "points are picked where the pointer is each time the start key goes down" {
+    let picked: Vec<Spot> = []
+    let presses: Vec<Press> = [Press { key: F6, from_ns: 100 * MS, to_ns: 200 * MS }, Press { key: F6, from_ns: 300 * MS, to_ns: 400 * MS }, Press { key: ESCAPE, from_ns: 500 * MS, to_ns: 600 * MS }]
+    provide { Lab.Desk(Bench { presses, drag_at: 250 * MS, drag_to: Spot { x: 7, y: 8 } }), FakeHands, FakeClock } {
+        pick_points(Chord { key: F6 }, { => false }, { at => picked.push(at) })
+    }
+    assert picked == [Spot { x: 500, y: 500 }, Spot { x: 7, y: 8 }]
+}
+
+test "a recording keeps the clicks and their waits, without those on the clicker's own window" {
+    let presses: Vec<Press> = [
+        Press { key: LEFT, from_ns: 50 * MS, to_ns: 80 * MS }, Press { key: LEFT, from_ns: 200 * MS, to_ns: 250 * MS }
+        Press { key: RIGHT, from_ns: 500 * MS, to_ns: 550 * MS }, Press { key: F6, from_ns: 700 * MS, to_ns: 800 * MS }
+    ]
+    let route: Vec<Step> = []
+    provide { Lab.Desk(Bench { presses, over_self_until: 100 * MS, drag_at: 400 * MS, drag_to: Spot { x: 7, y: 8 } }), FakeHands, FakeClock } {
+        route = record(Chord { key: F6 }, { => false }, { _ => () })
+    }
+    assert route.len() == 2 && route[0].x == 500 && route[1].x == 7 && route[1].key == RIGHT
+    assert route[0].wait_ms >= 297 && route[0].wait_ms <= 303 && route[1].wait_ms == route[0].wait_ms
+}
+
+test "later taps of a point stay at the point when the user nudges the mouse" {
+    let route: Vec<Step> = [Step { x: 100, y: 100, wait_ms: 1000 }]
+    let moved_at: u64 = 0
+    let (_, b) = trial_with(Profile { follows_route: true, route, taps: 3, click_limit: 1 }, Bench {}, false) { mut b =>
+        if b.now > 20 * MS { b.at = Spot { x: 777, y: 777 }; if moved_at == 0 { moved_at = b.now } }
+    }
+    assert moved_at > 0 && b.pressed_at == [Spot { x: 100, y: 100 }, Spot { x: 100, y: 100 }, Spot { x: 100, y: 100 }]
+}
+
+test "later taps are not sent into the own window" {
+    let window = Area { left: 850, top: 850, right: 950, bottom: 950 }
+    let first: u64 = 0
+    let (_, b) = trial_with(Profile { taps: 10, amount: 1.0, click_limit: 1 }, Bench { over_self_until: 9_000 * MS, own_window: .Some(window) }, false) { mut b =>
+        if b.now > 100 * MS && b.now < 9_000 * MS { b.at = Spot { x: 900, y: 900 }; if first == 0 { first = b.now } }
+        if b.now >= 9_000 * MS { b.at = Spot { x: 1, y: 1 } }
+    }
+    assert [d for d in downs(b) if d > first + 5 * MS && d < 9_000 * MS].len() == 0
+}
+
+test "moving the mouse stops a fast route" {
+    let route: Vec<Step> = [Step { x: 100, y: 100 }, Step { x: 110, y: 100 }]
+    let p = Profile { follows_route: true, uses_route_waits: false, amount: 200.0, route, stops_when_moved: true, second_limit: 5 }
+    let (r, _) = trial_with(p, Bench {}, false) { mut b => if b.now > 100 * MS { b.at = Spot { x: b.at.x + 8, y: b.at.y } } }
+    assert r.end == .Moved
+}
+
+test "a shortcut with more modifiers does not start the clicker" {
+    let f4 = Key { code: 62 }
+    provide { Lab.Desk(Bench { presses: [Press { key: Key { code: 56 }, from_ns: 0, to_ns: 400 * MS }, Press { key: f4, from_ns: 100 * MS, to_ns: 300 * MS }] }), FakeHands, FakeClock } {
+        let watch = Watch.begin(Chord { key: f4 })
+        Lab.with { mut b => b.now = 150 * MS }
+        assert !watch.pressed_alone(Chord { key: f4 })
+    }
+}
+
+priv layer Clipped: Hands needs { Lab, Hands } {
+    fn move_to(spot: Spot) -> bool { Lab.with { mut b => b.at = Spot { x: std.num.clamp(spot.x, 0, 799), y: std.num.clamp(spot.y, 0, 599) }; b.moves.push(b.at) }; true }
+    ..
+}
+
+test "a point the system does not let the pointer reach is not clicked elsewhere" {
+    provide { Lab.Desk(Bench {}), FakeHands, FakeClock } {
+        provide { Clipped } {
+            let r = run(Profile { follows_route: true, route: [Step { x: 1500, y: 900 }], click_limit: 2 }, 7, false, { => false }, { _ => () })
+            let sent: u64 = 0
+            Lab.with { mut b => sent = b.sent.len() }
+            assert sent == 0 && r.end == .OutOfReach { number: 1, at: Spot { x: 1500, y: 900 } }
+        }
+    }
+}
+
+test "a key the system will not let go is handed on, and let go as soon as that works" {
+    let (r, b) = trial(Profile { click_limit: 1 }, Bench { refused_ups: 300 }, false)
+    assert r.end == .Refused && r.stuck == .Some(LEFT) && !all_let_go(b)
+    provide { std.sys.Threads = std.sys.Threads.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
+        provide { Lab.Desk(Bench { refused_ups: 300 }), FakeHands, FakeClock } {
+            assert !keep_letting_go(LEFT, { => true })
+            assert keep_letting_go(LEFT, { => false })
+            let is_up = false
+            Lab.with { mut b => is_up = b.sent.len() == 1 && !b.sent[0].1.down }
+            assert is_up
+        }
+    }
+}
+
+test "a start sent as soon as a run ended is answered" {
+    provide { std.sys.Threads = std.sys.Threads.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let orders = std.sync.Channel.unbounded<Order>()
+        let stops = std.sync.Channel.unbounded<bool>()
+        let news = std.sync.Channel.unbounded<News>()
+        let answers: u64 = 0
+        let _ = orders.try_send(.Use(Profile { click_limit: 1 }))
+        let _ = orders.try_send(.Start)
+        provide { Lab.Desk(Bench {}), FakeHands, FakeClock } {
+            scope {
+                let serving = fork { serve(orders, stops, news, { => false }) }
+                while news.recv_timeout(2_000 * MS) is .Ok(said) {
+                    if said is .Ended(_) | .LeftOut(_) { answers += 1; if answers == 1 { let _ = orders.try_send(.Start) } else { break } }
+                }
+                orders.close()
+                std.tasks.Task.join_ok(move serving)
+            }
+        }
+        std.sync.Channel.release(move orders)
+        std.sync.Channel.release(move stops)
+        std.sync.Channel.release(move news)
+        assert answers == 2
+    }
+}
+
+/// A route of slow clicks during which a hand moves the pointer by `px` every millisecond, from 700 ms on, for `for_ms`.
+priv fn with_a_moving_hand(p: Profile, px: i32, for_ms: u64) -> Report {
+    let (report, _) = trial(p, Bench { sweeps: .Some(Sweep { px, from_ns: 700 * MS, to_ns: (700 + for_ms) * MS }), oversleeps_ns: 500_000 }, false)
+    report
+}
+
+test "a hand that moves the mouse does not end a route unless that was asked for" {
+    let route: Vec<Step> = [Step { x: 100, y: 100, wait_ms: 500 }, Step { x: 400, y: 300, wait_ms: 500 }]
+    for px in [1i32, 3, 9] {
+        for for_ms in [100u64, 250, 1_000] {
+            let report = with_a_moving_hand(Profile { follows_route: true, route: route.clone(), taps: 3, click_limit: 10 }, px, for_ms)
+            assert report.end == .Clicks
+        }
+    }
+    let slow: Vec<Step> = [Step { x: 100, y: 100, wait_ms: 10_000 }]
+    let (roomy, _) = trial_with(Profile { follows_route: true, route: slow, click_limit: 4, corner_px: 30 }, Bench {}, false) { mut b =>
+        if b.now > 5_000 * MS && b.now < 5_010 * MS { b.at = Spot { x: 700, y: 500 } }
+    }
+    assert roomy.end == .Clicks
+}
+
+test "a quick route with a corner stop ends when someone fights it" {
+    let route: Vec<Step> = [Step { x: 100, y: 100 }, Step { x: 110, y: 100 }]
+    let p = Profile { follows_route: true, uses_route_waits: false, amount: 200.0, route, corner_px: 30, second_limit: 5 }
+    let (r, _) = trial_with(p, Bench {}, false) { mut b => if b.now > 100 * MS { b.at = Spot { x: b.at.x + 40, y: b.at.y } } }
+    assert r.end == .Moved
+}
+
+test "a route does not stop itself" {
+    let (corner, b) = trial(Profile { follows_route: true, route: [Step { x: 5, y: 500 }, Step { x: 1900, y: 10 }], corner_px: 30 }, Bench {}, false)
+    assert corner.end == .InStopZone { number: 2, at: Spot { x: 1900, y: 10 } } && b.sent.is_empty()
+    let (near, _) = trial(Profile { follows_route: true, uses_route_waits: false, route: [Step { x: 600, y: 1060 }], scatter_px: 15, edge_px: 10, click_limit: 200 }, Bench {}, false)
+    assert near.end == .Clicks
+}
+
+test "Escape throws a recording away" {
+    let presses: Vec<Press> = [Press { key: LEFT, from_ns: 50 * MS, to_ns: 80 * MS }, Press { key: ESCAPE, from_ns: 200 * MS, to_ns: 250 * MS }]
+    provide { Lab.Desk(Bench { presses }), FakeHands, FakeClock } {
+        let heard: u64 = 0
+        assert record(Chord { key: F6 }, { => false }, { n => heard = n }).is_empty() && heard == 1
+    }
+}
+
+/// A route of two near points with a corner stop, while a hand pushes the pointer up and right without pause.
+priv fn shoved(gap_ms: u64, uses_waits: bool, px_per_ms: i32) -> Report {
+    let route: Vec<Step> = [Step { x: 900, y: 500, wait_ms: gap_ms }, Step { x: 910, y: 500, wait_ms: gap_ms }]
+    let p = Profile { follows_route: true, uses_route_waits: uses_waits, unit: .EveryMillisecond, amount: gap_ms.to_f64(), route, corner_px: 30, second_limit: 20 }
+    let last: u64 = 0
+    let (report, _) = trial_with(p, Bench {}, false) { mut b =>
+        if b.now > 100 * MS {
+            let step = ((b.now - last) / MS).to_i32() * px_per_ms
+            b.at = Spot { x: std.num.min(b.at.x + step, 1919), y: std.num.max(b.at.y - step, 0) }
+        }
+        last = b.now
+    }
+    report
+}
+
+test "a corner stop works at every speed of a route" {
+    for gap_ms in [100u64, 200, 240, 260, 300, 400, 490, 600, 1_000, 1_400, 2_000] {
+        for px in [1i32, 2, 3] {
+            for uses_waits in [true, false] { assert shoved(gap_ms, uses_waits, px).end is .Moved | .Corner }
+        }
+    }
+}
+
+test "a hand that goes to and fro does not count as heading for a corner" {
+    let route: Vec<Step> = [Step { x: 900, y: 500, wait_ms: 400 }]
+    let turn: i32 = 1
+    let (report, _) = trial_with(Profile { follows_route: true, route, corner_px: 30, click_limit: 20 }, Bench {}, false) { mut b =>
+        if b.at.x == 900 { turn = -turn; b.at = Spot { x: 900 + 80 * turn, y: 500 } }
+    }
+    assert report.end == .Clicks
+}
+
+priv const TWO_SCREENS: [Area; 2] = [Area { left: -1366, top: 0, right: 0, bottom: 768 }, Area { left: 0, top: 0, right: 1920, bottom: 1080 }]
+
+test "scatter never aims beside a smaller screen" {
+    let p = Profile { follows_route: true, uses_route_waits: false, route: [Step { x: -900, y: 760 }], scatter_px: 20, click_limit: 200 }
+    let (report, b) = trial(p, Bench { screens: [a for a in TWO_SCREENS] }, false)
+    assert report.end == .Clicks && b.moves.all({ m => is_on_screen(TWO_SCREENS, m) })
+}
+
+test "every screen has its own corners, and edges only where the pointer cannot go on" {
+    let corner = Profile { corner_px: 30 }
+    let edge = Profile { edge_px: 10 }
+    assert stop_zone(corner, Spot { x: -1366, y: 767 }, TWO_SCREENS) == .Some(.Corner)
+    assert stop_zone(corner, Spot { x: 0, y: 0 }, TWO_SCREENS) == .Some(.Corner)
+    assert stop_zone(edge, Spot { x: -700, y: 767 }, TWO_SCREENS) == .Some(.Edge)
+    assert stop_zone(edge, Spot { x: 0, y: 900 }, TWO_SCREENS) == .Some(.Edge)
+    assert stop_zone(edge, Spot { x: 0, y: 400 }, TWO_SCREENS).is_none()
+    assert stop_zone(edge, Spot { x: -1, y: 400 }, TWO_SCREENS).is_none()
+}
+
+test "the key that stops a run in a terminal does not start one in the window" {
+    provide { std.sys.Threads = std.sys.Threads.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let orders = std.sync.Channel.unbounded<Order>()
+        let stops = std.sync.Channel.unbounded<bool>()
+        let news = std.sync.Channel.unbounded<News>()
+        let end: End = .Refused
+        provide { Lab.Desk(Bench { presses: [Press { key: F6, from_ns: 1_000 * MS, to_ns: 1_300 * MS }] }), FakeHands, FakeClock } {
+            scope {
+                let serving = fork { serve(orders, stops, news, { => true }) }
+                let _ = orders.try_send(.Start)
+                assert news.recv_timeout(2_000 * MS) == .Ok(.LeftOut(.Elsewhere))
+                end = run(Profile { amount: 5.0, key: RIGHT }, 7, false, { => false }, { _ => () }).end
+                wait_until_up(F6, { => false })
+                orders.close()
+                std.tasks.Task.join_ok(move serving)
+            }
+        }
+        assert end == .StartKey && news.try_recv().is_err()
+        std.sync.Channel.release(move orders)
+        std.sync.Channel.release(move stops)
+        std.sync.Channel.release(move news)
+    }
+}
+
+test "a corner or an edge stops a run before its first click" {
+    let route: Vec<Step> = [Step { x: 500, y: 500 }]
+    for p in [
+        Profile { corner_px: 30, delay_ms: 1_500, click_limit: 40 }
+        Profile { corner_px: 30, delay_ms: 1_500, amount: 10_000.0, click_limit: 40 }
+        Profile { edge_px: 10, delay_ms: 1_500, amount: 1_000.0, click_limit: 40 }
+        Profile { corner_px: 30, delay_ms: 1_500, follows_route: true, route, click_limit: 40 }
+    ] {
+        let (late, b) = trial(p, Bench { drag_at: 700 * MS, drag_to: Spot { x: 1919, y: 0 } }, false)
+        assert late.end is .Corner | .Edge && b.sent.is_empty() && b.now < 720 * MS
+    }
+    let (at_once, b) = trial(Profile { corner_px: 30 }, Bench { at: Spot { x: 1919, y: 0 } }, false)
+    assert at_once.end == .Corner && b.sent.is_empty()
+}
+
+test "keys are never typed into the window of this program" {
+    let space = key_named("space") ?? ESCAPE
+    let (report, b) = trial(Profile { key: space, click_limit: 5 }, Bench { focus_until: 3_000 * MS, over_self_until: std.u64.MAX }, false)
+    assert report.end == .Clicks && downs(b).len() == 5 && downs(b)[0] >= 3_000 * MS
+    let (clicks, c) = trial(Profile { click_limit: 5 }, Bench { focus_until: std.u64.MAX }, false)
+    assert clicks.end == .Clicks && downs(c)[0] < 100 * MS
+    let (stopped, d) = trial(Profile { key: space }, Bench { focus_until: std.u64.MAX, presses: [Press { key: F6, from_ns: 1_000 * MS, to_ns: 1_050 * MS }] }, false)
+    assert stopped.end == .StartKey && d.sent.is_empty()
+}
+
+test "a start key that the system calls something else still stops a run, but starts none" {
+    let start = key_named("numpad 1") ?? ESCAPE
+    let renamed: Vec<Press> = [Press { key: start, from_ns: 1_000 * MS, to_ns: 1_050 * MS }]
+    let (report, b) = trial(Profile { start: Chord { key: start } }, Bench { shift_renames: renamed.clone() }, false)
+    assert report.end == .StartKey && b.now < 1_010 * MS && all_let_go(b)
+    provide { Lab.Desk(Bench { shift_renames: renamed }), FakeHands, FakeClock } {
+        let watch = Watch.begin(Chord { key: start })
+        Lab.with { mut b => b.now = 1_010 * MS }
+        assert !watch.pressed_alone(Chord { key: start })
+    }
+}
+
+test "the start key is heard while a button cannot be let go" {
+    let stop: Vec<Press> = [Press { key: F6, from_ns: 1_100 * MS, to_ns: 1_150 * MS }]
+    let (report, b) = trial_with(Profile { amount: 1.0 }, Bench { presses: stop }, false) { mut b => if b.now > 1_005 * MS && b.now < 1_012 * MS { b.refused_ups = 20 } }
+    assert report.end == .StartKey && all_let_go(b) && downs(b).len() == 2
+}
+
+test "nothing moves or is pressed while the user still holds a mouse button" {
+    let space = key_named("space") ?? ESCAPE
+    let route: Vec<Step> = [Step { x: 100, y: 100, key: space }, Step { x: 400, y: 300 }]
+    let held: Vec<Press> = [Press { key: LEFT, from_ns: 980 * MS, to_ns: 1_090 * MS }]
+    let (report, b) = trial(Profile { follows_route: true, route: route.clone(), click_limit: 4 }, Bench { focus_until: 1_000 * MS, presses: held }, false)
+    assert report.end == .Clicks && downs(b)[0] >= 1_090 * MS && b.pressed_at[0] == Spot { x: 100, y: 100 }
+    let early: Vec<Press> = [Press { key: LEFT, from_ns: 0, to_ns: 300 * MS }]
+    let (_, c) = trial(Profile { follows_route: true, route, click_limit: 1 }, Bench { presses: early }, false)
+    assert c.moves.len() == 1 && downs(c)[0] >= 300 * MS
+}
+
+test "Shift does not take a number pad key away from someone who wants to stop" {
+    if !std.os.windows() { return }
+    let start = key_named("numpad 1") ?? ESCAPE
+    let p = Profile { start: Chord { key: start }, second_limit: 10 }
+    let never_up = Press { key: start, from_ns: 0, to_ns: std.u64.MAX }
+    let shift = Press { key: LEFT_SHIFT, from_ns: 2_000 * MS, to_ns: 2_300 * MS }
+    let (held, a) = trial(p, Bench { presses: [never_up, shift] }, true)
+    assert held.end == .StartKey && a.now < 2_010 * MS && all_let_go(a)
+    let (toggled, b) = trial(p, Bench { presses: [never_up], shift_renames: [Press { key: start, from_ns: 3_000 * MS, to_ns: 3_050 * MS }] }, false)
+    assert toggled.end == .StartKey && b.now < 3_010 * MS && b.now >= 3_000 * MS
+}
+
+test "a number pad key and its other name cannot start and be pressed at once" {
+    if !std.os.windows() { return }
+    let one = key_named("numpad 1") ?? ESCAPE
+    let end = key_named("end") ?? ESCAPE
+    assert !Profile { start: Chord { key: one }, key: end }.trouble().is_empty()
+    assert !Profile { start: Chord { key: end }, key: one }.trouble().is_empty()
+    assert Profile { start: Chord { key: one }, key: RIGHT }.trouble().is_empty()
+}
+
+test "a click that is due while the user drags something waits for the end of it" {
+    let drag: Vec<Press> = [Press { key: LEFT, from_ns: 4_500 * MS, to_ns: 6_500 * MS }]
+    let route: Vec<Step> = [Step { x: 400, y: 300 }]
+    for p in [Profile { unit: .EveryMillisecond, amount: 5_000.0, follows_route: true, route, uses_route_waits: false, click_limit: 3 }, Profile { unit: .EveryMillisecond, amount: 5_000.0, click_limit: 3 }] {
+        let (report, b) = trial(p, Bench { presses: drag.clone() }, false)
+        let at = downs(b)
+        assert report.end == .Clicks && at[1] >= 6_500 * MS && at[1] < 6_520 * MS && at[2] >= at[1] + 4_990 * MS
+    }
+    let aiming: Vec<Press> = [Press { key: RIGHT, from_ns: 4_500 * MS, to_ns: 6_500 * MS }]
+    let (_, c) = trial(Profile { unit: .EveryMillisecond, amount: 5_000.0, click_limit: 3 }, Bench { presses: aiming }, false)
+    assert downs(c)[1] < 5_020 * MS
+}
+
+test "waiting for a key to come up has an end" {
+    provide { Lab.Desk(Bench { presses: [Press { key: F6, from_ns: 0, to_ns: std.u64.MAX }] }), FakeHands, FakeClock } {
+        wait_until_up(F6, { => false })
+        assert std.sys.Clock.now() < 2_100 * MS
+    }
+}
+
+test "Shift is not pressed by a run that a number pad key starts" {
+    if !std.os.windows() { return }
+    assert !Profile { start: Chord { key: key_named("numpad 1") ?? ESCAPE }, key: LEFT_SHIFT }.trouble().is_empty()
+}
+
+test "a drag after a long wait is safe also when the next points come quickly" {
+    for quick_ms in [0u64, 10, 19, 25] {
+        let route: Vec<Step> = [Step { x: 100, y: 100, wait_ms: quick_ms }, Step { x: 400, y: 300, wait_ms: 5_000 }]
+        let drag: Vec<Press> = [Press { key: LEFT, from_ns: 4_500 * MS, to_ns: 6_500 * MS }]
+        let (report, b) = trial(Profile { follows_route: true, route, click_limit: 4 }, Bench { presses: drag }, false)
+        assert report.end == .Clicks && downs(b)[2] >= 6_500 * MS
+    }
+}
+
+test "the pointer is left alone while the clicker's own window covers a point" {
+    let route: Vec<Step> = [Step { x: 100, y: 100, wait_ms: 100 }, Step { x: 900, y: 300, wait_ms: 100 }]
+    let own = Area { left: 850, top: 250, right: 950, bottom: 350 }
+    let (report, b) = trial(Profile { follows_route: true, route, click_limit: 4 }, Bench { own_window: .Some(own), over_self_until: 5_000 * MS }, false)
+    assert report.end == .Clicks && b.moves.len() == 4 && downs(b)[1] >= 5_000 * MS
+}
+
+test "a pointer that rests on the clicker's own window right beside the point does not deafen the run" {
+    let own = Area { left: 101, top: 0, right: 300, bottom: 300 }
+    let stop: Vec<Press> = [Press { key: F6, from_ns: 2_000 * MS, to_ns: 2_050 * MS }]
+    let p = Profile { follows_route: true, uses_route_waits: false, amount: 1.0, taps: 3, route: [Step { x: 100, y: 100 }] }
+    let (report, b) = trial_with(p, Bench { own_window: .Some(own), over_self_until: 8_000 * MS, presses: stop }, false) { mut b => if b.at.x == 100 { b.at.x = 101 } }
+    assert report.end == .StartKey && b.now < 2_010 * MS && b.pressed_at.all({ at => at.x == 100 })
+}

@@ -1,0 +1,6 @@
+Package {
+    name: "driver"
+    entry: "driver.main"
+    ffi: Ffi {}
+    deps: [Dep { name: "click" }, Dep { name: "hands", allow_ffi: true }]
+}

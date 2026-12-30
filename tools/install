@@ -1,0 +1,30 @@
+#!/bin/sh
+set -eu
+root=$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd)
+destination=${DESTDIR:-}
+
+remove() {
+  rm -f "$destination/usr/bin/bloodclicker" "$destination/usr/share/applications/bloodclicker.desktop" \
+    "$destination/usr/share/icons/hicolor/scalable/apps/bloodclicker.svg"
+  rm -rf "$destination/usr/lib/bloodclicker"
+  echo "Removed Bloodclicker. If you ran tools/linux-access, undo it with: tools/linux-access --remove"
+}
+
+add() {
+  [ -x "$root/dist/bin/bloodclicker" ] || { echo "install: run tools/build first" >&2; exit 1; }
+  install -Dm755 "$root/dist/bin/bloodclicker" "$destination/usr/bin/bloodclicker"
+  install -Dm755 "$root/dist/lib/bloodclicker/libwgpu_native.so" "$destination/usr/lib/bloodclicker/libwgpu_native.so"
+  install -Dm644 "$root/packaging/bloodclicker.desktop" "$destination/usr/share/applications/bloodclicker.desktop"
+  install -Dm644 "$root/assets/icon.svg" "$destination/usr/share/icons/hicolor/scalable/apps/bloodclicker.svg"
+  echo "Installed Bloodclicker. Open it from your apps, or run: bloodclicker"
+}
+
+case "${1:-}" in
+  '') action=add ;;
+  --remove) action=remove ;;
+  *) echo "usage: tools/install [--remove]" >&2; exit 2 ;;
+esac
+if [ -z "$destination" ] && [ "$(id -u)" != 0 ]; then
+  exec sudo "$0" "$@"
+fi
+"$action"

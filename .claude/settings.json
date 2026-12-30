@@ -1,0 +1,13 @@
+{
+  "permissions": {
+    "deny": [
+      "Bash(*bloodclicker run *)",
+      "Bash(*bloodclicker.com run *)",
+      "Bash(*bloodclicker.exe run *)",
+      "PowerShell(*bloodclicker run *)",
+      "PowerShell(*bloodclicker.com run *)",
+      "PowerShell(*bloodclicker.exe run *)",
+      "Bash(sudo *tools/linux-access*)"
+    ]
+  }
+}

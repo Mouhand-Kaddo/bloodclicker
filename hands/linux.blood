@@ -1,0 +1,106 @@
+namespace hands
+
+pub shareable extern service Libclick {
+    @target(os: "linux")
+    priv fn powers() -> u32 = "bloodclicker_powers"
+    @target(os: "linux")
+    priv fn send(code: u32, down: u32) -> i32 = "bloodclicker_send"
+    @target(os: "linux")
+    priv fn move_to(x: i32, y: i32) -> i32 = "bloodclicker_move"
+    @target(os: "linux")
+    priv fn pointer(mut x: i32, mut y: i32) -> i32 = "bloodclicker_pointer"
+    @target(os: "linux")
+    priv fn is_down(code: u32) -> i32 = "bloodclicker_is_down"
+    @target(os: "linux")
+    priv fn screens(mut numbers: [i32]) -> i32 = "bloodclicker_screens"
+    @target(os: "linux")
+    priv fn is_over_self() -> i32 = "bloodclicker_is_over_self"
+    @target(os: "linux")
+    priv fn has_focus() -> i32 = "bloodclicker_has_focus"
+    @target(os: "linux")
+    priv fn was_nudged() -> i32 = "bloodclicker_was_nudged"
+    @target(os: "linux")
+    priv fn nudge() -> i32 = "bloodclicker_nudge"
+    @target(os: "linux")
+    priv fn listen_for(code: u32, modifiers: u32) = "bloodclicker_listen_for"
+    @target(os: "linux")
+    priv fn stop_waiting() = "bloodclicker_stop_waiting"
+    @target(os: "linux")
+    priv fn get_ready() = "bloodclicker_get_ready"
+}
+
+priv const CLICKS: u32 = 1
+priv const HEARS_KEYS: u32 = 2
+priv const KNOWS_POINTER: u32 = 4
+priv const MOVES_POINTER: u32 = 8
+priv const IS_WAYLAND: u32 = 16
+priv const WAS_REFUSED: u32 = 32
+priv const HEARS_ANY_KEY: u32 = 64
+
+priv fn powers_from(bits: u32) -> Powers {
+    Powers {
+        clicks: bits & CLICKS != 0, hears_keys: bits & HEARS_KEYS != 0, knows_pointer: bits & KNOWS_POINTER != 0
+        moves_pointer: bits & MOVES_POINTER != 0, is_wayland: bits & IS_WAYLAND != 0
+        was_refused: bits & WAS_REFUSED != 0, hears_any_key: bits & HEARS_ANY_KEY != 0
+    }
+}
+
+priv fn mod_bits(mods: click.Mods) -> u32 { (if mods.ctrl { 1 } else { 0 }) + (if mods.alt { 2 } else { 0 }) + (if mods.shift { 4 } else { 0 }) }
+
+pub layer Linux: click.Hands needs { Libclick } {
+    fn send(strokes: [click.Stroke]) -> u64 {
+        let took: u64 = 0
+        if std.os.target() is .Linux {
+            while took < strokes.len() && Libclick.send(strokes[took].key.code.to_u32(), if strokes[took].down { 1 } else { 0 }) != 0 { took += 1 }
+        }
+        took
+    }
+    fn get_ready() {
+        if std.os.target() is .Linux { Libclick.get_ready() }
+    }
+    fn move_to(spot: click.Spot) -> bool {
+        if std.os.target() is .Linux { Libclick.move_to(spot.x, spot.y) != 0 } else { false }
+    }
+    fn pointer() -> Option<click.Spot> {
+        if std.os.target() is .Linux {
+            let x: i32 = 0
+            let y: i32 = 0
+            if Libclick.pointer(mut x, mut y) != 0 { .Some(click.Spot { x, y }) } else { .None }
+        } else { .None }
+    }
+    fn is_down(key: click.Key) -> bool {
+        if std.os.target() is .Linux { Libclick.is_down(key.code.to_u32()) != 0 } else { false }
+    }
+    fn screens() -> Vec<click.Area> {
+        if std.os.target() is .Linux {
+            let numbers: [i32; 128] = [0; 128]
+            let count = Libclick.screens(mut numbers).to_u64()
+            return [click.Area { left: numbers[i * 4], top: numbers[i * 4 + 1], right: numbers[i * 4 + 2], bottom: numbers[i * 4 + 3] } for i in 0..count]
+        }
+        []
+    }
+    fn is_over_self() -> bool {
+        if std.os.target() is .Linux { Libclick.is_over_self() != 0 } else { false }
+    }
+    fn has_focus() -> bool {
+        if std.os.target() is .Linux { Libclick.has_focus() != 0 } else { false }
+    }
+    fn was_nudged() -> bool {
+        if std.os.target() is .Linux { Libclick.was_nudged() != 0 } else { false }
+    }
+}
+
+pub layer LinuxSystem: System needs { Libclick } {
+    fn powers() -> Powers {
+        if std.os.target() is .Linux { powers_from(Libclick.powers()) } else { powers_from(0) }
+    }
+    fn nudge() -> bool {
+        if std.os.target() is .Linux { Libclick.nudge() != 0 } else { false }
+    }
+    fn listen_for(start: click.Chord) {
+        if std.os.target() is .Linux { Libclick.listen_for(start.key.code.to_u32(), mod_bits(start.mods)) }
+    }
+    fn stop_waiting() {
+        if std.os.target() is .Linux { Libclick.stop_waiting() }
+    }
+}

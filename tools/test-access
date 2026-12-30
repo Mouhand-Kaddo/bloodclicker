@@ -1,0 +1,51 @@
+#!/bin/sh
+set -eu
+root=$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd)
+[ "${BLOODCLICKER_THROWAWAY_MACHINE:-}" = yes ] || {
+  echo "test-access: this changes who may read the keyboard. Run it only in a throwaway sandbox: tools/test-boat" >&2
+  exit 1
+}
+fail() { echo "FAIL  $1" >&2; exit 1; }
+readable() { find /dev/input -name 'event*' -readable | wc -l; }
+
+if echo n | "$root/tools/linux-access" >/dev/null; then fail "saying no must stop it"; fi
+[ ! -e /etc/udev/rules.d/70-bloodclicker.rules ] || fail "saying no must change nothing"
+echo "ok    saying no changes nothing"
+
+"$root/tools/linux-access" --yes >/dev/null
+[ "$(readable)" -gt 0 ] || fail "the logged-in user must be able to read the keyboard"
+[ -w /dev/uinput ] || fail "the logged-in user must be able to click"
+echo "ok    access is given to the logged-in user"
+
+hidden=$(command -v setfacl)
+sudo -n mv "$hidden" "$hidden.hidden"
+status=0
+said=$("$root/tools/linux-access" --remove 2>&1) || status=$?
+sudo -n mv "$hidden.hidden" "$hidden"
+case "$status:$said" in
+  0:* | *Removed.*) fail "without setfacl --remove must fail and say so" ;;
+esac
+[ -e /etc/udev/rules.d/70-bloodclicker.rules ] || fail "without setfacl --remove must change nothing"
+echo "ok    --remove fails loudly when setfacl is missing"
+
+sudo -n mv "$hidden" "$hidden.hidden"
+printf '#!/bin/sh\nexit 0\n' | sudo -n tee "$hidden" >/dev/null
+sudo -n chmod 755 "$hidden"
+status=0
+"$root/tools/linux-access" --remove >/dev/null 2>&1 || status=$?
+sudo -n mv "$hidden.hidden" "$hidden"
+[ "$status" != 0 ] || fail "--remove must fail while the keyboard can still be read"
+echo "ok    --remove fails loudly when the access stays"
+
+"$root/tools/linux-access" --remove >/dev/null
+[ "$(readable)" = 0 ] || fail "nobody may read the keyboard after --remove"
+for file in /etc/udev/rules.d/70-bloodclicker.rules /etc/modules-load.d/bloodclicker.conf /usr/share/libinput/90-bloodclicker.quirks; do
+  [ ! -e "$file" ] || fail "$file must be gone after --remove"
+done
+echo "ok    --remove takes it all back"
+
+"$root/tools/install" >/dev/null
+bloodclicker --version | sed 's/^/ok    installed: /'
+"$root/tools/install" --remove >/dev/null
+if [ -e /usr/bin/bloodclicker ] || [ -e /usr/lib/bloodclicker ]; then fail "install --remove must leave nothing"; fi
+echo "ok    install --remove leaves nothing"

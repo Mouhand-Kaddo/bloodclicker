@@ -1,0 +1,312 @@
+namespace app
+
+priv const ALL_POWERS: hands.Powers = hands.Powers { clicks: true, hears_keys: true, knows_pointer: true, moves_pointer: true, is_wayland: false }
+priv const WAYLAND_POWERS: hands.Powers = hands.Powers { clicks: true, hears_keys: false, knows_pointer: false, moves_pointer: false, is_wayland: true }
+priv const NO_POWERS: hands.Powers = hands.Powers { clicks: false, hears_keys: false, knows_pointer: false, moves_pointer: false, is_wayland: true }
+
+/// What the pretend mouse was told, and when it should act up.
+priv struct PadFacts {
+    now: u64 = 0
+    downs: u64 = 0
+    ups: u64 = 0
+    moves: Vec<click.Spot> = []
+    refuses_after: u64 = std.u64.MAX
+    interrupt_after: u64 = std.u64.MAX
+}
+
+priv shareable service Pad {
+    fn with(change: (mut PadFacts) -> ());
+}
+
+priv layer Pad.Memory(move facts: PadFacts): Pad {
+    let kept: std.sync.Mutex<PadFacts> = std.sync.Mutex.new(move facts)
+    fn with(change: (mut PadFacts) -> ()) { kept.with { mut f => change(mut f) } }
+}
+
+priv layer PadHands: click.Hands needs { Pad } {
+    fn send(strokes: [click.Stroke]) -> u64 {
+        let took: u64 = 0
+        Pad.with { mut f =>
+            if f.downs < f.refuses_after {
+                for s in strokes { if s.down { f.downs += 1 } else { f.ups += 1 } }
+                took = strokes.len()
+            }
+        }
+        took
+    }
+    fn move_to(spot: click.Spot) -> bool { Pad.with { mut f => f.moves.push(spot) }; true }
+    fn pointer() -> Option<click.Spot> {
+        let at = click.Spot { x: 500, y: 500 }
+        Pad.with { mut f => if !f.moves.is_empty() { at = f.moves[f.moves.len() - 1] } }
+        .Some(at)
+    }
+    fn is_down(key: click.Key) -> bool { false }
+    fn screens() -> Vec<click.Area> { [click.Area { left: -1920, top: 0, right: 1920, bottom: 1080 }] }
+    fn is_over_self() -> bool { false }
+    fn was_nudged() -> bool { false }
+}
+
+priv layer PadClock: std.sys.Clock needs { Pad } {
+    fn now() -> u64 {
+        let t: u64 = 0
+        Pad.with { mut f => f.now += 1_000; t = f.now }
+        t
+    }
+    fn wall() -> std.time.Timestamp { std.time.Timestamp { ns: 0 } }
+    fn zone_offset(t: std.time.Timestamp) -> i64 fails { std.sys.IoError } { 0 }
+    fn sleep(d: std.time.Duration) { Pad.with { mut f => f.now += d.ns.to_u64() } }
+}
+
+/// Presses Ctrl+C once the pretend mouse went down often enough.
+priv layer PadSignals: std.sys.Signals needs { std.sys.Signals, Pad } {
+    fn try_recv(w: std.sys.SignalWatcher) -> Option<std.sys.Signal> fails { std.sys.IoError } {
+        let is_due = false
+        Pad.with { mut f => is_due = f.downs >= f.interrupt_after }
+        if is_due { .Some(.Int) } else { std.sys.Signals.try_recv(w)? }
+    }
+    ..
+}
+
+priv layer PadSystem(powers: hands.Powers): hands.System {
+    fn powers() -> hands.Powers { powers }
+    fn nudge() -> bool { true }
+}
+
+priv struct Outcome { status: Option<u8>, out: str, err: str, pad: PadFacts, still_watching: bool }
+
+priv fn outcome_of(args: [str], powers: hands.Powers, saved: Saved, move facts: PadFacts) -> Outcome
+    needs { std.sys.Signals, std.sys.Signals.TestControl } fails { std.Malformed }
+{
+    let result = Outcome { status: .None, out: "", err: "", pad: PadFacts {}, still_watching: false }
+    let home = std.sys.EnvMap.from([("APPDATA", "/home"), ("XDG_CONFIG_HOME", "/home")])?
+    provide { PadSignals, Pad.Memory(move facts), PadHands, PadClock, PadSystem(powers), std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Env.Fixed(move home) } {
+        if !saved.profiles.is_empty() { assert save(settings_folder(), saved) == "" }
+        result.status = run_command(args)
+        result.out = std.sys.Stdio.Capture.stdout_text()?
+        result.err = std.sys.Stdio.Capture.stderr_text()?
+        result.still_watching = std.sys.Signals.Test.open_count() > 0
+        Pad.with { mut f => result.pad = f.clone() }
+    }
+    result
+}
+
+priv fn misuse_of(args: [str]) -> str {
+    if parse_command(args) is .Misused(why) { why } else { "accepted" }
+}
+
+priv fn profile_from(words: [str]) -> click.Profile {
+    let args: Vec<str> = ["run"]
+    for w in words { args.push(w.clone()) }
+    let .Run(request) = parse_command(args) else { return click.Profile { name: "refused" } }
+    tweaked(click.Profile {}, request.tweaks)
+}
+
+test "the window opens without arguments, and for the callers own switches" {
+    assert parse_command([]) == .OpenWindow
+    assert parse_command(["--headless-render", "x", "y.png", "--help"]) == .OpenWindow
+    assert parse_command(["--draw-scene"]) == .OpenWindow
+}
+
+test "help and version are understood" {
+    assert parse_command(["--help"]) == .ShowHelp && parse_command(["-h"]) == .ShowHelp
+    assert parse_command(["run", "--cps", "banana", "--help"]) == .ShowHelp
+    assert parse_command(["--version"]) == .ShowVersion
+    assert parse_command(["check", "--json"]) == .Check { json: true }
+    assert parse_command(["profiles"]) == .ListProfiles { json: false }
+    assert parse_command(["keys"]) == .ListKeys && parse_command(["toggle"]) == .Toggle
+}
+
+test "every option lands in the profile" {
+    let p = profile_from(["--every", "2s", "--key", "right", "--taps", "2", "--hold", "30%", "--random", "10", "--human", "--clicks", "5", "--for", "1m", "--delay", "1.5s", "--at", "10,20", "--at=-300,40", "--scatter", "4", "--corner-stop", "--edge-stop", "7", "--stop-when-moved", "--start-key", "ctrl+f7"])
+    assert p.amount == 2.0 && p.unit == .EverySecond && p.key == click.RIGHT && p.taps == 2 && p.hold_percent == 30
+    assert p.spread_percent == 10 && p.feel == .Human && p.click_limit == 5 && p.second_limit == 60 && p.delay_ms == 1500
+    assert p.follows_route && !p.uses_route_waits && p.route.len() == 2
+    assert p.route[1].x == -300 && p.route[1].key == click.RIGHT
+    assert p.scatter_px == 4 && p.corner_px == CORNER_PX && p.edge_px == 7 && p.stops_when_moved
+    assert p.start.name() == "Ctrl + F7"
+}
+
+test "the last of two equal options counts" {
+    assert profile_from(["--cps", "5", "--cps=8"]).amount == 8.0
+    assert profile_from(["--cps", "5", "--every", "1h"]).unit == .EveryHour
+}
+
+test "human timing varies the clicks unless variation was turned off" {
+    assert profile_from(["--human"]).spread_percent == HUMAN_VARIATION
+    assert profile_from(["--human", "--random", "0"]).spread_percent == 0
+}
+
+test "options change a saved profile and leave the rest of it alone" {
+    let route: Vec<click.Step> = [click.Step { x: 1, y: 2, key: click.MIDDLE, wait_ms: 900 }]
+    let base = click.Profile { name: "Farm", follows_route: true, route, click_limit: 9, corner_px: 30 }
+    assert tweaked(base, []) == base
+    let faster = tweaked(base, [.Speed { amount: 3.0, unit: .PerSecond }, .ClickLimit(0), .CornerStop(0)])
+    assert !faster.uses_route_waits && faster.route == base.route && faster.click_limit == 0 && faster.corner_px == 0
+    assert tweaked(base, [.Press(click.RIGHT)]).route[0].key == click.RIGHT
+    let elsewhere = tweaked(base, [.Point(click.Spot { x: 7, y: 8 })])
+    assert elsewhere.route.len() == 1 && elsewhere.route[0].x == 7
+}
+
+test "hostile values get a message and never a trap" {
+    let nasty: Vec<str> = [
+        "", " ", "-", "--", "=", "-11", "-0.5", "nan", "NaN", "inf", "-inf", "1e999", "99999999999999999999999999", "18446744073709551616"
+        "0x10", "1,2,3", ",", "é", "éms", "🩸s", "\u{202e}5s", "\u{200b}", "٣", "<script>alert(1)</script>", "5 5s", "--ms", "9e14h"
+        "2147483648,0", "-2147483649,1", "2147483647,2147483647", "%", "%%", "+", "ctrl+", "+f6", "ctrl+é", "\u{0}", "a\nb"
+    ]
+    let long = ""
+    for _ in 0..20_000 { long.push("é") }
+    nasty.push(long)
+    for name in ["--cps", "--every", "--taps", "--hold", "--random", "--clicks", "--for", "--delay", "--at", "--scatter", "--corner-stop", "--edge-stop", "--start-key", "--key"] {
+        for value in nasty {
+            let why = misuse_of(["run", "$name=$value"])
+            assert why != "accepted" && why.contains(name) && why.len() < 700
+            assert !why.contains("\u{202e}") && !why.contains("\n") && !why.contains("\u{0}")
+        }
+    }
+    for value in nasty { assert misuse_of([value.clone()]) != "accepted" && misuse_of(["run", value.clone()]) != "accepted" && misuse_of(["check", value.clone()]) != "accepted" }
+    for value in ["ms", "s", "m", "h", "-1s", " s"] {
+        for name in ["--every", "--for", "--delay", "--cps", "--at"] { assert misuse_of(["run", name.clone(), value.clone()]).contains(name) }
+    }
+}
+
+test "numbers at the borders are accepted and just past them refused" {
+    assert profile_from(["--cps", "10000"]).amount == 10_000.0 && misuse_of(["run", "--cps", "10001"]).contains("10000")
+    assert misuse_of(["run", "--cps", "0"]).contains("--every")
+    assert profile_from(["--every", "0.1ms"]).amount == 0.1 && misuse_of(["run", "--every", "0.05ms"]).contains("0.1ms")
+    assert profile_from(["--every", "720h"]).amount == 720.0 && misuse_of(["run", "--every", "721h"]).contains("720h")
+    assert profile_from(["--for", "8760h"]).second_limit == click.LONGEST_RUN_SECONDS && misuse_of(["run", "--for", "8761h"]).contains("8760h")
+    assert misuse_of(["run", "--for", "1500ms"]).contains("whole seconds")
+    assert profile_from(["--delay", "24h"]).delay_ms == click.LONGEST_WAIT_MS && misuse_of(["run", "--delay", "25h"]).contains("24h")
+    let farthest = profile_from(["--at", "-32000,32000"])
+    assert farthest.route[0].x == -32_000 && farthest.tidied() == farthest && misuse_of(["run", "--at", "32001,0"]).contains("32000")
+    assert misuse_of(["run", "--taps", "11"]).contains("1 to 10") && misuse_of(["run", "--hold", "0"]).contains("1 to 95")
+    assert misuse_of(["run", "--clicks", "1,00"]).contains("whole number")
+}
+
+test "missing values, stray words and unknown options are named" {
+    assert misuse_of(["run", "--cps"]).contains("--cps 10") && misuse_of(["run", "--cps", "--human"]).contains("needs a value")
+    assert misuse_of(["run", "--every", "100"]).contains("unit")
+    assert misuse_of(["run", "fast"]).contains("fast") && misuse_of(["run", "--turbo"]).contains("--turbo") && misuse_of(["run", "-x"]).contains("-x")
+    assert misuse_of(["run", "--human=yes"]).contains("takes no value")
+    assert misuse_of(["keys", "--json"]).contains("--json") && misuse_of(["klick"]).contains("klick")
+    assert misuse_of(["run", "--profile="]).contains("--profile")
+}
+
+test "a run prints what it does and how it ended" {
+    provide { std.sys.Signals.Test } {
+        let r = outcome_of(["run", "--cps", "50", "--clicks", "25"], ALL_POWERS, Saved {}, PadFacts {})?
+        assert r.status == .Some(0) && r.pad.downs == 25 && r.pad.ups == 25 && !r.still_watching
+        assert r.out.contains("Clicking the left button at the pointer, 50 per second. Stops after 25 clicks. Press F6 or Ctrl+C to stop.\n")
+        assert r.out.contains("25 clicks at") && r.err.is_empty()
+    }
+}
+
+test "Ctrl+C ends a run with every button let go" {
+    provide { std.sys.Signals.Test } {
+        let r = outcome_of(["run"], ALL_POWERS, Saved {}, PadFacts { interrupt_after: 3 })?
+        assert r.status == .Some(0) && r.pad.downs == 3 && r.pad.ups == 3 && !r.still_watching
+    }
+}
+
+test "the JSON result stands alone on the output" {
+    provide { std.sys.Signals.Test } {
+        let r = outcome_of(["run", "--every", "100ms", "--for", "2s", "--json"], ALL_POWERS, Saved {}, PadFacts {})?
+        assert r.out.lines().len() == 1 && r.err.contains("Ctrl+C")
+        let line = std.json.decode<RunLine>(r.out.trim())?
+        assert line.end == "time" && line.clicks == 20 && line.seconds == 2.0 && line.per_second == 10.0
+    }
+}
+
+test "a refusal by the system fails the run" {
+    provide { std.sys.Signals.Test } {
+        let r = outcome_of(["run", "--json"], ALL_POWERS, Saved {}, PadFacts { refuses_after: 2 })?
+        assert r.status == .Some(1) && r.out.contains("\"refused\"") && r.out.lines().len() == 1 && r.err.contains(end_text(.Refused)) && r.err.contains("may still be down")
+        let plain_run = outcome_of(["run"], ALL_POWERS, Saved {}, PadFacts { refuses_after: 2 })?
+        assert plain_run.status == .Some(1) && plain_run.err.contains(end_text(.Refused)) && !plain_run.out.contains(end_text(.Refused))
+    }
+}
+
+test "a point on no screen fails the run and names the point" {
+    provide { std.sys.Signals.Test } {
+        let r = outcome_of(["run", "--at", "5,5", "--at", "5000,300", "--json"], ALL_POWERS, Saved {}, PadFacts {})?
+        assert r.status == .Some(1) && r.out.contains("\"off_screen\"") && r.err.contains("5000,300") && r.pad.downs == 0 && r.pad.moves.is_empty()
+    }
+}
+
+test "commands leave a damaged settings file alone and do not run from it" {
+    provide { std.sys.Signals.Test, std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Env.Fixed(std.sys.EnvMap.from([("APPDATA", "/home"), ("XDG_CONFIG_HOME", "/home")])?) } {
+        let folder = settings_folder()
+        std.sys.Fs.make_dir_all(folder)?
+        std.sys.write_text(file_in(folder), "{\"profiles\":[{\"name\":\"Farm\",\"click_limit\":\"ten\"}]}")?
+        provide { Pad.Memory(PadFacts {}), PadHands, PadClock, PadSystem(ALL_POWERS) } {
+            assert run_command(["profiles"]) == .Some(1) && run_command(["run", "--profile", "Farm"]) == .Some(1)
+            let downs: u64 = 0
+            Pad.with { mut f => downs = f.downs }
+            assert downs == 0
+        }
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("window once") && std.sys.Fs.list(folder)?.len() == 1
+        assert std.sys.Fs.read_text(file_in(folder))?.contains("ten")
+    }
+}
+
+test "a saved profile is found by name and can be changed" {
+    provide { std.sys.Signals.Test } {
+        let saved = Saved { profiles: [click.Profile {}, click.Profile { name: "Ünï Farm", key: click.RIGHT, click_limit: 4 }] }
+        let r = outcome_of(["run", "--profile", "Ünï farm", "--at", "-5,6"], ALL_POWERS, saved, PadFacts {})?
+        assert r.status == .Some(0) && r.pad.downs == 4 && r.pad.moves[0] == click.Spot { x: -5, y: 6 }
+        let missing = outcome_of(["run", "--profile", "Nope"], ALL_POWERS, saved, PadFacts {})?
+        assert missing.status == .Some(1) && missing.err.contains("Nope") && missing.pad.downs == 0
+        let listed = outcome_of(["profiles"], ALL_POWERS, saved, PadFacts {})?
+        assert listed.out.contains("Ünï Farm: Clicking the right button")
+        let json = outcome_of(["profiles", "--json"], ALL_POWERS, saved, PadFacts {})?
+        assert std.json.decode<ProfileList>(json.out.trim())?.profiles.len() == 2
+    }
+}
+
+test "nothing is clicked when it could not work or could not be stopped" {
+    provide { std.sys.Signals.Test } {
+        let clash = outcome_of(["run", "--key", "f6"], ALL_POWERS, Saved {}, PadFacts {})?
+        assert clash.status == .Some(1) && clash.err.contains("F6") && clash.pad.downs == 0
+        let scatter = outcome_of(["run", "--scatter", "5"], ALL_POWERS, Saved {}, PadFacts {})?
+        assert scatter.status == .Some(2) && scatter.err.contains("--at") && scatter.pad.downs == 0
+        let blocked = outcome_of(["run"], NO_POWERS, Saved {}, PadFacts {})?
+        assert blocked.status == .Some(1) && blocked.err.contains("linux-access") && blocked.pad.downs == 0
+        let route = outcome_of(["run", "--at", "1,2"], WAYLAND_POWERS, Saved {}, PadFacts {})?
+        assert route.status == .Some(1) && route.err.contains("--at") && route.pad.downs == 0
+    }
+}
+
+test "a desktop that hides things is told about plainly" {
+    provide { std.sys.Signals.Test } {
+        let r = outcome_of(["run", "--corner-stop", "--clicks", "1"], WAYLAND_POWERS, Saved {}, PadFacts {})?
+        assert r.status == .Some(0) && r.err.contains("will not stop it") && r.out.contains("Press Ctrl+C here to stop.") && !r.out.contains("F6")
+        let good = outcome_of(["check"], ALL_POWERS, Saved {}, PadFacts {})?
+        assert good.status == .Some(0) && good.out.contains("Everything works here.")
+        let bad = outcome_of(["check", "--json"], NO_POWERS, Saved {}, PadFacts {})?
+        assert bad.status == .Some(1) && std.json.decode<CheckLine>(bad.out.trim())?.advice.len() == 3
+    }
+}
+
+test "every listed key can be used" {
+    for row in click.KEYS { assert misuse_of(["run", "--key", row.name.clone()]) == "accepted" && key_list().contains(row.name) }
+}
+
+test "a run from a terminal is known to the window for as long as it goes on" {
+    provide { std.sys.MemFs, Pad.Memory(PadFacts {}), PadClock } {
+        assert !is_run_claimed("/home/b")
+        let one = claim_run("/home/b")
+        let two = claim_run("/home/b")
+        assert is_run_claimed("/home/b")
+        Claim.release(move one)
+        assert is_run_claimed("/home/b")
+        Claim.release(move two)
+        assert !is_run_claimed("/home/b")
+    }
+}
+
+test "thousands are read in the terminal as in the window" {
+    assert profile_from(["--every", "1,500ms"]).amount == 1500.0
+    assert profile_from(["--cps", "5,000"]).amount == 5000.0
+    assert profile_from(["--every", "1,5s"]).amount == 1.5
+    assert profile_from(["--clicks", "5,000"]).click_limit == 5_000
+}

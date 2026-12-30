@@ -1,0 +1,39 @@
+namespace app
+
+priv const WATCH_NS: u64 = 1_000_000_000
+priv const CALMING_FRAMES: u64 = 150
+priv const MOST_CALMINGS: u64 = 3
+
+/// Notices when a graphics driver keeps this program busy although nothing happens in its window, and says when to draw because of it.
+/// Known of AMD drivers with Radeon Anti-Lag: from about the third frame of a window to the 130th, one of their threads never rests.
+/// https://github.com/GPUOpen-Drivers/AMD-Gfx-Drivers/issues/106
+@derive(Copy, Eq, Show)
+pub struct Calmer {
+    priv frames_left: u64 = 0
+    priv calmings: u64 = 0
+    priv since_ns: u64 = 0
+    priv spent_ns: u64 = 0
+}
+
+/// Whether to draw a frame now. `spent_ns` is the processor time this program has used, or nothing where no such driver is at work.
+pub fn Calmer.wants_frame(mut c: Calmer, now: u64, spent_ns: Option<u64>, is_idle: bool) -> bool {
+    let .Some(spent) = spent_ns else { return false }
+    if c.frames_left > 0 {
+        c.frames_left -= 1
+        c.since_ns = 0
+        return true
+    }
+    if !is_idle || c.calmings >= MOST_CALMINGS {
+        c.since_ns = 0
+        return false
+    }
+    if c.since_ns > 0 && now < c.since_ns + WATCH_NS { return false }
+    let is_busy = c.since_ns > 0 && (spent - c.spent_ns) * 2 > now - c.since_ns
+    c.since_ns = now
+    c.spent_ns = spent
+    if is_busy {
+        c.calmings += 1
+        c.frames_left = CALMING_FRAMES
+    }
+    is_busy
+}

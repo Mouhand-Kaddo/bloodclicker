@@ -1,0 +1,7 @@
+namespace hands
+
+test "every wish that came in at once is passed on" {
+    assert asks_from(0).is_empty()
+    assert asks_from(2) == [Ask.Go]
+    assert asks_from(5) == [Ask.Open, Ask.Quit]
+}

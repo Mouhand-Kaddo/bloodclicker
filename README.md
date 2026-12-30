@@ -1,0 +1,107 @@
+<img src="assets/icon.svg" width="96" height="96" alt="">
+
+# Bloodclicker
+
+An auto-clicker for Windows and Linux, written in [Blood](https://blood-lang.org). It clicks the mouse or presses a key for
+you, from a window or from the terminal.
+
+![The Bloodclicker window](docs/window.png)
+
+## What it does
+
+- **Any speed** from one click a month to 10,000 a second, set as clicks per second or as the time between clicks.
+- **Any button or key**, with double clicks and more, and a choice of how long each press is held.
+- **Clicks where you want**: at the pointer, or at a list of points in turn, each hit exactly or within a few pixels.
+- **Less regular clicks** if you want them: an even spread, or varied the way a person does.
+- **Stops by itself** after a number of clicks, after a time, when the pointer goes to a corner or edge, or when you
+  move the mouse.
+- **Saved profiles**, and one key to start and stop (F6 unless you change it).
+- **Keeps running in the tray** on Windows after you close the window, if you turn that on.
+- **A command line** with JSON results, for scripts.
+
+It has no installer, sounds, translations or macOS version, and no tray icon on Linux.
+
+## Try it on Windows
+
+Download the Windows zip from [Releases](https://github.com/Mouhand-Kaddo/bloodclicker/releases/latest), unpack it anywhere
+and open `bloodclicker.exe`. The program is not signed, so Windows may warn about an unknown publisher. Choose More info, then Run
+anyway, if you trust it. `SHA256SUMS.txt` on the same page lets you check the file.
+
+To build it yourself, run `pwsh tools/setup.ps1` and `pwsh tools/build.ps1`, then open `dist/windows/bloodclicker.exe`.
+
+In a terminal, `bloodclicker` starts `bloodclicker.com`, the same program for terminals:
+
+```sh
+bloodclicker run --cps 10 --clicks 100 --delay 3s
+bloodclicker run --every 2s --key space --for 5m
+bloodclicker run --at 400,300 --at 800,300 --corner-stop
+bloodclicker --help
+```
+
+Press F6 or Ctrl+C to stop.
+
+## Try it on Linux
+
+This needs an x86-64 computer with glibc 2.39 or newer, such as Ubuntu 24.04. From
+[Releases](https://github.com/Mouhand-Kaddo/bloodclicker/releases/latest), get one of these:
+
+- **Ubuntu and Debian:** the `.deb`. Install it with `sudo apt install ./bloodclicker-*.deb`.
+- **Others:** the `.tar.gz`. Unpack it and run `tools/install` in it.
+
+To build it yourself instead: `tools/setup-ubuntu` installs the packages it needs on Ubuntu.
+
+```sh
+tools/setup
+tools/build
+tools/install
+```
+
+That is all on X11, Hyprland and sway. Nothing asks for permission there.
+
+KDE Plasma 6 and GNOME ask you on the first start, and remember the answer:
+
+- **KDE** asks once whether Bloodclicker may control the mouse and keyboard. Press Allow.
+- **GNOME** asks twice. Press Add for the start key. Then turn on Allow Remote Interaction and press Share. It asks about the
+  start key again whenever you change it.
+
+If you say no, Bloodclicker does not click, and it asks again only when you start it anew. GNOME shows a sign at the top of the
+screen while Bloodclicker may click.
+
+On other Wayland desktops, run `tools/linux-access` once, then sign out and in. Read what it says first: it lets **every** app
+you run read your keyboard and click for you. `tools/linux-access --remove` takes it back, and needs the package `acl`.
+
+Real clicks were tested on X11, Hyprland 0.57, sway, KDE Plasma 6.8 and GNOME 51. Hyprland, KDE and GNOME
+were tested in cloud sandboxes without a real screen, KDE and GNOME with their own questions and their own answers.
+
+## Good to know
+
+- Windows ignores clicks on programs that run as administrator, unless Bloodclicker does too. While such a program is in front, Windows
+  may also hide the start key from Bloodclicker. Click another window first, or use the Stop button.
+- On Wayland desktops other than Hyprland, Bloodclicker cannot tell where the pointer is. It will click its own window there,
+  and it cannot stop at a corner or when you move the mouse.
+- On sway, KDE and GNOME, other apps do not get the start key while Bloodclicker is open.
+- On KDE and GNOME, Bloodclicker cannot tell whether its own window has the keyboard. A run that presses keys may type into it,
+  so click the other window first.
+- On KDE and GNOME, a mouse button cannot be the start key, and a letter means the key that types it on a US keyboard.
+- On Linux, Ctrl+Z in the terminal pauses a run with every button up, and `fg` goes on with it. On KDE and GNOME, a run also waits, and ends after
+  a few seconds, when the desktop stops passing on the start key.
+- On X11, sway, Hyprland and KDE, a small helper called `let-go-of-keys` runs next to Bloodclicker. When Bloodclicker crashes or is killed, it
+  lets go of whatever is held, gives the start key back, and ends. It cannot help when the system ends all programs of the session at once.
+- When another program freezes Bloodclicker (SIGSTOP), a held button is let go on X11 and sway only.
+- Many games and apps look at the mouse once per frame and miss clicks at high speeds.
+
+## How fast is it really?
+
+On a Windows 11 PC, a test window received 5,000 real clicks a second for just over a second, with none lost.
+[docs/benchmark.md](docs/benchmark.md) has all the numbers, how they were measured, and two failed runs that are not explained yet.
+In Linux sandboxes, X11, KDE and GNOME lost none at 5,000 a second either. Where `tools/linux-access` is used, some were lost at
+that speed on a busy computer, and none at 2,000.
+
+## Working on it
+
+`tools/check` runs every lint, rule and test on Linux, and `tools/check.ps1` does on Windows. `tools/test-boat` really clicks on every
+Linux desktop above, in cloud sandboxes. [AGENTS.md](AGENTS.md) has the rules.
+
+## License
+
+[MIT](LICENSE). [licenses](licenses) has those of the parts that are built in.

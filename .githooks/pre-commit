@@ -1,0 +1,6 @@
+#!/bin/sh
+root=$(git rev-parse --show-toplevel)
+case "$(uname -s)" in
+  MINGW* | MSYS* | CYGWIN*) exec pwsh -NoProfile -File "$root/tools/check.ps1" ;;
+  *) exec "$root/tools/check" ;;
+esac

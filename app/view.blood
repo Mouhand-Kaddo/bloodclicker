@@ -1,0 +1,561 @@
+namespace app
+
+@derive(Copy)
+priv struct Frame { w: f32, h: f32, left: f32, right: f32, pad: f32 }
+
+priv fn frame_of(w: f32, h: f32) -> Frame {
+    let left = if is_narrow(w) { 220.0 } else { std.num.clamp(w * 0.32, 248.0, 340.0) }
+    Frame { w, h, left, right: w - left, pad: if w < 820.0 { 16.0 } else { 24.0 } }
+}
+
+/// Whether a tiling desktop squeezed the window below the width it asks for. The labels then stand above their controls.
+priv fn is_narrow(width: f32) -> bool { width < 760.0 }
+
+priv const SLOW_NS: f64 = 2_000_000_000.0
+priv const LABEL_W: f32 = 118.0
+priv const SETTINGS_W: f32 = 640.0
+
+/// Below this height the left side has no room for the heart trace and a message at once.
+priv const SHORT_H: f32 = 640.0
+
+pub fn draw(s: State, mut v: ui.View<Msg>) {
+    let p = palette()
+    let f = frame_of(v.width(), v.height())
+    let root = v.style(ui.Style { bg: .Some(p.ground) })
+    v.stack("root", ui.Box { w: .Fill, h: .Fill, style: root }) { mut v =>
+        v.key(ui.KeyIn.Escape, ui.Mods {}, .GoBack)
+        v.row("page", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+            heart_side(s, f, mut v)
+            v.scroll("settings", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets { left: f.pad, top: 20.0, right: f.pad - BAR_W, bottom: 28.0 } }) { mut v =>
+                let room = std.num.min(f.right - f.pad * 2.0, SETTINGS_W)
+                v.col("parts", ui.Box { w: .Fixed { pt: room }, gap: 22.0 }) { mut v =>
+                    speed_part(s, mut v)
+                    press_part(s, mut v)
+                    place_part(s, room, mut v)
+                    start_part(s, mut v)
+                    stop_part(s, mut v)
+                    tuning_part(s, mut v)
+                    if s.has_tray { app_part(s, room, mut v) }
+                }
+            }
+            scroll_bar(mut v, "bar", s.settings)
+        }
+        if s.ear != .Nothing { listening(s, f, mut v) }
+    }
+}
+
+/// When a slow run clicks next. Empty when that depends on the point it is at.
+priv fn next_text(s: State, t: click.Tally) -> str {
+    let p = s.acting()
+    if p.follows_route && p.uses_route_waits { return "so far" }
+    let left = p.pace_ns() - (t.elapsed_ns - t.last_ns).to_f64()
+    "next in ${if p.spread_percent > 0 { "about " } else { "" }}${left_text(left)}"
+}
+
+/// What the left side says in large letters, and the line under it.
+priv struct Headline { figure: str, font: ui.Font, under: str, is_advice: bool }
+
+priv fn headline(s: State) -> Headline {
+    let p = s.acting()
+    if s.pulse == .Still && p.follows_route && p.route.is_empty() { return Headline { figure: "0", font: HUGE, under: "points to click", is_advice: false } }
+    let pace = p.pace_ns()
+    let is_slow = pace > SLOW_NS
+    let many = noun(p, false)
+    let (figure, under) = match s.pulse {
+        .Still => if is_slow { (span_text(pace), "between $many, when running") } else { (idle_rate_text(1_000_000_000.0 / pace), "$many per second, when running") }
+        .Beating(t) => {
+            if t.pause != .Nothing {
+                return Headline { figure: "Waiting", font: LARGE, under: "${pause_text(t.pause)}.", is_advice: true }
+            }
+            if t.starts_in_ms > 0 { (std.text.fmt_f64_fixed(t.starts_in_ms.to_f64() / 1000.0, 1), "seconds until it starts") }
+            else if is_slow { (count_text(t.clicks), "${noun(p, t.clicks == 1)}, ${next_text(s, t)}") }
+            else if t.is_measured() { (rate_text(t.rate()), "$many per second, measured") }
+            else { (idle_rate_text(1_000_000_000.0 / pace), "$many per second") }
+        }
+    }
+    Headline { figure, font: HUGE, under, is_advice: false }
+}
+
+/// How the start key works right now. Empty when it would do nothing.
+priv fn key_hint(s: State) -> str {
+    let key = s.acting().start.name()
+    if s.pulse is .Beating(_) && s.powers.hears_keys { return if s.runs_by_hold { "Let go of $key to stop" } else { "or press $key to stop" } }
+    if s.pulse == .Still && !s.trouble().is_empty() { return "" }
+    if !s.powers.hears_keys { return "or run: bloodclicker toggle" }
+    if s.profile().trigger == .Hold { "or hold $key anywhere" } else { "or press $key anywhere" }
+}
+
+priv fn heart_side(s: State, f: Frame, mut v: ui.View<Msg>) {
+    let p = palette()
+    let inner = f.left - f.pad * 2.0
+    let beating = s.pulse is .Beating(_)
+    let side = v.style(ui.Style { bg: .Some(p.panel) })
+    let trouble = s.trouble()
+    let is_short = f.h < SHORT_H
+    let has_message = !(s.note.is_empty() && trouble.is_empty() && s.powers.trouble().is_empty())
+    v.col("heart", ui.Box { w: .Fixed { pt: f.left }, h: .Fill, style: side }) { mut v =>
+        v.col("beat", ui.Box { gap: 8.0, pad: ui.Insets { left: f.pad, top: 16.0, right: f.pad, bottom: 14.0 } }) { mut v =>
+            v.row("name", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+                drop_mark(mut v, "drop", 20.0)
+                words(mut v, "words", "Bloodclicker", STRONG, p.quiet)
+            }
+            if beating || !(is_short && has_message) { trace(s, inner, mut v) }
+            v.col("figure", ui.Box { pad: ui.Insets { left: 0.0, top: 0.0, right: 0.0, bottom: 8.0 } }) { mut v =>
+                let said = headline(s)
+                v.row("rate", ui.Box { h: .Fixed { pt: line_height(HUGE) }, align: .Center }) { mut v => words(mut v, "words", said.figure, said.font, p.text) }
+                lines_of(mut v, "under", wrapped(mut v, said.under, BODY, inner, 2, .End), BODY, if said.is_advice { p.caution } else { p.quiet }, 0.0)
+            }
+            button(mut v, "go", if beating { "Stop" } else { "Start" }, ButtonSpec { push: if beating { .Halt } else { .Action }, w: .Fill, h: 44.0, enabled: beating || trouble.is_empty() }, .Go)
+            let hint = key_hint(s)
+            if !hint.is_empty() { lines_of(mut v, "hint", wrapped(mut v, hint, BODY, inner, 2, .End), BODY, p.quiet, 0.0) }
+            v.col("messages", ui.Box { gap: 8.0 }) { mut v =>
+                v.describe_live_polite()
+                if !trouble.is_empty() && (!beating || s.is_wrong()) { said_lines(mut v, "trouble", trouble, inner, p.caution) }
+                if trouble.is_empty() && !s.powers.trouble().is_empty() && s.note != s.powers.trouble() { said_lines(mut v, "powers", s.powers.trouble(), inner, p.caution) }
+                if beating && s.changed_while_beating { said_lines(mut v, "later", "Changes count from the next start.", inner, p.caution) }
+                if !s.note.is_empty() {
+                    let note = wrapped(mut v, s.note, BODY, inner, if is_short && !trouble.is_empty() { 3 } else { 6 }, .End)
+                    lines_of(mut v, "note", note, BODY, if s.note_is_bad { p.caution } else { p.text }, 0.0)
+                }
+            }
+        }
+        profile_list(s, f, mut v)
+        v.row("total", ui.Box { h: .Fixed { pt: if is_short { 30.0 } else { 40.0 } }, align: .Center, pad: ui.Insets.xy(f.pad, 0.0) }) { mut v =>
+            let now = if s.pulse is .Beating(t) { t.clicks } else { 0 }
+            let total = fitted(mut v, "${clicks_text(s.saved.lifetime_clicks + now)} in all", BODY, inner, .End)
+            words(mut v, "count", total, BODY, p.quiet)
+        }
+    }
+}
+
+priv fn said_lines(mut v: ui.View<Msg>, key: str, text: str, width: f32, ink: ui.Color) {
+    let lines = wrapped(mut v, text, BODY, width, 6, .End)
+    lines_of(mut v, key, lines, BODY, ink, 0.0)
+}
+
+/// How many beats the line shows: more for a faster clicker, on a scale people can see.
+priv fn beats_for(per_second: f64) -> u64 {
+    let beats: u64 = 1
+    let reach = 1.0
+    while reach < per_second && beats < 9 {
+        reach *= 3.0
+        beats += 1
+    }
+    beats
+}
+
+priv const TRACE_H: f32 = 54.0
+priv const TRACE_REST: f32 = 32.0
+priv const TRACE_STEP: f32 = 8.0
+priv const GLOW: f32 = 0.45
+priv const BEAT: [(f32, f32); 5] = [(-2.0, TRACE_REST), (-1.0, 38.0), (0.0, 6.0), (1.0, 49.0), (1.8, TRACE_REST)]
+
+/// The line of a heart trace, in pieces short enough to be lit one by one.
+priv fn trace_line(width: f32, beats: u64) -> Vec<(f32, f32)> {
+    let corners: Vec<(f32, f32)> = [(1.0, TRACE_REST)]
+    let pitch = width / std.num.max(beats, 1).to_f32()
+    let unit = std.num.min(pitch / 6.0, 9.0)
+    for i in 0..beats {
+        let mid = (i.to_f32() + 0.5) * pitch
+        for mark in BEAT { corners.push((mid + mark.0 * unit, mark.1)) }
+    }
+    corners.push((width - 1.0, TRACE_REST))
+    let line: Vec<(f32, f32)> = [corners[0]]
+    for i in 1..corners.len() {
+        let (from, to) = (corners[i - 1], corners[i])
+        let pieces = std.num.max(((to.0 - from.0) / TRACE_STEP).ceil().to_u64(), 1)
+        for n in 1..pieces + 1 {
+            let share = n.to_f32() / pieces.to_f32()
+            line.push((from.0 + (to.0 - from.0) * share, from.1 + (to.1 - from.1) * share))
+        }
+    }
+    line
+}
+
+priv const BEAT_FADE_MS: f64 = 1200.0
+
+/// A heart trace whose beats stand as close as the clicks do. While the clicker clicks, a light runs along it, one beat for each
+/// click up to three a second. When clicks are far apart, the beat lights up as each one happens. It lies flat while the clicker counts down or waits.
+priv fn trace(s: State, width: f32, mut v: ui.View<Msg>) {
+    let p = palette()
+    let per_second = 1_000_000_000.0 / s.acting().pace_ns()
+    let beats = beats_for(per_second)
+    let is_clicking = if s.pulse is .Beating(t) { t.starts_in_ms == 0 && t.pause == .Nothing } else { false }
+    let is_empty = s.acting().follows_route && s.acting().route.is_empty()
+    let line = trace_line(width, if is_empty { 0 } else if s.pulse == .Still || is_clicking { beats } else { 0 })
+    let is_slow = 1_000_000_000.0 / per_second > SLOW_NS
+    let since_click_ms = if s.pulse is .Beating(t) && t.clicks > 0 { (t.elapsed_ns - t.last_ns).to_f64() / 1_000_000.0 } else { BEAT_FADE_MS }
+    let afterglow = std.num.max(1.0 - since_click_ms / BEAT_FADE_MS, 0.0).to_f32()
+    let sweep_ms = (beats.to_f64() * 1000.0 / std.num.clamp(per_second, 0.5, 3.0)).to_u64()
+    v.canvas("trace", ui.Size { w: width, h: TRACE_H }) { mut c, t =>
+        let head = t.cycle_ms(sweep_ms)
+        for i in 1..line.len() {
+            let (from, to) = (line[i - 1], line[i])
+            let behind = head - (from.0 + to.0) / 2.0 / width
+            let since = if behind < 0.0 { behind + 1.0 } else { behind }
+            let glow = if !is_clicking { 0.0 } else if is_slow { afterglow } else if s.is_calm { 1.0 } else { std.num.max(1.0 - since / GLOW, 0.0) }
+            let st = ui.canvas.StrokeStyle { width: 2.0, ink: p.vein.mix_srgb(p.vein_edge, glow), caps: ui.CAP_ROUND }
+            c.line(ui.canvas.Pt.new(from.0, from.1), ui.canvas.Pt.new(to.0, to.1), st)
+        }
+    }
+}
+
+pub const ROW_H: f32 = 32.0
+pub const ROW_GAP: f32 = 2.0
+
+priv fn profile_list(s: State, f: Frame, mut v: ui.View<Msg>) {
+    let p = palette()
+    let inner = f.left - f.pad * 2.0
+    let beating = s.pulse is .Beating(_)
+    v.col("profiles", ui.Box { w: .Fill, h: .Fill, gap: 6.0 }) { mut v =>
+        v.row("head", ui.Box { align: .Center, pad: ui.Insets { left: f.pad, top: 6.0, right: f.pad - 8.0, bottom: 0.0 } }) { mut v =>
+            words(mut v, "title", "Profiles", STRONG, p.text)
+            v.describe_heading()
+            v.space()
+            button(mut v, "add", "New", ButtonSpec { push: .Quiet, h: 28.0, enabled: !beating, said: "New profile" }, .AddProfile)
+        }
+        v.row("shelf", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+            v.scroll("list", ui.Box { w: .Fill, h: .Fill, gap: ROW_GAP, pad: ui.Insets { left: f.pad - 10.0, top: 0.0, right: 4.0, bottom: 0.0 } }) { mut v =>
+                for i in 0..s.saved.profiles.len() {
+                    let on = i == s.saved.open
+                    let look = ui.Style { focus_for: v.id_at("profile", i), radius: 6.0, bg: if on { .Some(p.row_hover) } else { .None }, pad: ui.Insets.xy(10.0, 0.0) }
+                    let style = v.style(if beating { look } else { ui.Style { hover_bg: .Some(p.row_hover), pressed_bg: .Some(p.line), ..look } })
+                    let name = shown_name(s.saved.profiles[i].name)
+                    let shown = fitted(mut v, name, BODY, inner - 2.0, .End)
+                    v.row_at("profile", i, ui.Box { h: .Fixed { pt: ROW_H }, align: .Center, style }) { mut v =>
+                        if beating { v.describe(ui.DISABLED, "") } else { v.on_click(.OpenProfile(i)) }
+                        v.describe_label(name)
+                        v.describe_radio(on)
+                        words(mut v, "name", shown, if on { STRONG } else { BODY }, if on { p.text } else if beating { p.edge } else { p.quiet })
+                    }
+                }
+            }
+            scroll_bar(mut v, "bar", s.names)
+        }
+        let rule = v.style(ui.Style { bg: .Some(p.line) })
+        v.rect("rule", ui.Box { h: .Fixed { pt: 1.0 }, style: rule })
+        if s.asking == .RemoveProfile {
+            let name = fitted(mut v, shown_name(s.profile().name), BODY, inner - 62.0, .End)
+            v.row("question", ui.Box { pad: ui.Insets.xy(f.pad, 0.0) }) { mut v => words(mut v, "words", "Delete \"$name\"?", BODY, p.text) }
+        } else { v.row("caption", ui.Box { pad: ui.Insets.xy(f.pad, 0.0) }) { mut v => words(mut v, "name", "Profile name", BODY, p.quiet) } }
+        v.row("rename", ui.Box { gap: 8.0, align: .Center, pad: ui.Insets { left: f.pad, top: 4.0, right: f.pad, bottom: 0.0 } }) { mut v =>
+            if s.asking == .RemoveProfile {
+                sure(mut v, "", "Delete", .RemoveProfile)
+            } else {
+                entry(s, .Name, "Profile name", .Fill, mut v)
+                if s.saved.profiles.len() > 1 { button(mut v, "remove", "Delete", ButtonSpec { h: 32.0, enabled: !beating, said: "Delete this profile" }, .AskToRemove) }
+            }
+        }
+    }
+}
+
+/// Asks before something is lost. The safe answer stands where the button that asked was.
+priv fn sure(mut v: ui.View<Msg>, question: str, yes: str, move msg: Msg) {
+    if !question.is_empty() { words(mut v, "question", question, BODY, palette().text) }
+    v.space()
+    button(mut v, "yes", yes, ButtonSpec { push: .Action, h: 32.0 }, move msg)
+    button(mut v, "no", "Keep", ButtonSpec { h: 32.0 }, .KeepIt)
+}
+
+priv fn entry_key(e: Entry) -> str {
+    match e {
+        .Amount => "amount"
+        .Spread => "spread"
+        .Hold => "hold"
+        .Scatter => "scatter"
+        .Clicks => "clicks"
+        .Seconds => "seconds"
+        .Delay => "delay"
+        .Name => "name"
+    }
+}
+
+/// A box to type in. Its edge turns amber when what it holds cannot be used.
+priv fn entry(s: State, e: Entry, label: str, w: ui.Sizing, mut v: ui.View<Msg>) {
+    let text = s.text_of(e)
+    let hint = match e { .Clicks | .Seconds => "no limit", .Hold => "short", .Name => plain(s.profile().name), .Amount => "", _ => "0" }
+    typing_box(mut v, entry_key(e), BoxWords { label: label.clone(), hint, text }, w, s.wrong.contains(e)) { move t => .Typed { entry: e, text: move t } }
+}
+
+/// What a box says: `label` for a screen reader, `hint` while it is empty.
+priv struct BoxWords { label: str, hint: str, text: str }
+
+priv fn typing_box(mut v: ui.View<Msg>, key: str, said: BoxWords, w: ui.Sizing, wrong: bool, send: (move str) -> Msg) {
+    let p = palette()
+    let style = v.style(ui.Style {
+        focus_for: v.scope_id().child(key), font: font_for(said.text, BODY), bg: .Some(p.ground), radius: RADIUS, color: .Some(if said.text.is_empty() { p.quiet } else { p.text })
+        border_w: if wrong { 1.5 } else { 1.0 }, border: .Some(if wrong { p.caution } else { p.edge }), pad: ui.Insets.xy(10.0, 0.0)
+    })
+    v.field(key, if said.text.is_empty() { said.hint } else { said.label }, said.text, ui.FieldSpec { w, h: .Fixed { pt: 32.0 }, style }, send)
+    v.describe_label(if wrong { "${said.label}. What it holds cannot be used" } else { said.label })
+}
+
+priv fn part(mut v: ui.View<Msg>, key: str, title: str, body: (mut ui.View<Msg>) -> ()) {
+    let p = palette()
+    v.col(key, ui.Box { gap: 10.0 }) { mut v =>
+        words(mut v, "title", title, LEAD, p.text)
+        v.describe_heading()
+        body(mut v)
+    }
+}
+
+/// One line of settings: what it is on the left, the controls on the right.
+priv fn line(mut v: ui.View<Msg>, key: str, label: str, body: (mut ui.View<Msg>) -> ()) {
+    let p = palette()
+    if is_narrow(v.width()) {
+        v.col(key, ui.Box { gap: 6.0 }) { mut v =>
+            if !label.is_empty() { words(mut v, "label", label, BODY, p.quiet) }
+            v.row("controls", ui.Box { gap: 6.0, align: .Center }) { mut v => body(mut v) }
+        }
+        return
+    }
+    v.row(key, ui.Box { gap: 8.0, align: .Center }) { mut v =>
+        v.row("side", ui.Box { w: .Fixed { pt: LABEL_W }, align: .Center }) { mut v => words(mut v, "label", label, BODY, p.quiet) }
+        body(mut v)
+    }
+}
+
+/// Tick boxes that stand under the controls of the lines above.
+priv fn ticks(mut v: ui.View<Msg>, body: (mut ui.View<Msg>, f32) -> ()) {
+    v.col("ticks", ui.Box { pad: ui.Insets { left: if is_narrow(v.width()) { 0.0 } else { LABEL_W + 2.0 } } }) { mut v => body(mut v, if is_narrow(v.width()) { 0.0 } else { 6.0 }) }
+}
+
+priv fn after(mut v: ui.View<Msg>, key: str, text: str) { words(mut v, key, text, BODY, palette().quiet) }
+
+priv fn speed_part(s: State, mut v: ui.View<Msg>) {
+    let pr = s.profile()
+    let per: [(click.Unit, str); 4] = [(.PerSecond, "second"), (.PerMinute, "minute"), (.PerHour, "hour"), (.PerDay, "day")]
+    let every: [(click.Unit, str); 4] = [(.EveryMillisecond, "ms"), (.EverySecond, "seconds"), (.EveryMinute, "minutes"), (.EveryHour, "hours")]
+    let is_wait = is_wait_unit(pr.unit)
+    part(mut v, "speed", "Speed") { mut v =>
+        if pr.follows_route && pr.uses_route_waits {
+            line(mut v, "waits", "Set by") { mut v => after(mut v, "why", if pr.route.is_empty() { "the wait at each point" } else { "the wait at each point, below" }) }
+            return
+        }
+        line(mut v, "way", "Set by") { mut v =>
+            chip(mut v, "per", "Rate", !is_wait, .SetAsWait(false))
+            chip(mut v, "every", "Interval", is_wait, .SetAsWait(true))
+        }
+        line(mut v, "amount", if is_wait { if uses_keys(pr) { "One press every" } else { "One click every" } } else { if uses_keys(pr) { "Presses" } else { "Clicks" } }) { mut v =>
+            entry(s, .Amount, if is_wait { "Time between clicks" } else { "Clicks" }, .Fixed { pt: 88.0 }, mut v)
+            if !is_wait { after(mut v, "each", "per") }
+            for u in if is_wait { every } else { per } { chip_said(mut v, u.1, ChipWords { label: u.1.clone(), said: if is_wait { "Time in ${u.1}" } else { "Clicks per ${u.1}" } }, pr.unit == u.0, .PickUnit(u.0)) }
+        }
+        if pr.gap_ns() <= 1_000_000_000.0 / click.FASTEST_PER_SECOND { line(mut v, "limit", "") { mut v => after(mut v, "fastest", "${count_text(click.FASTEST_PER_SECOND.to_u64())} per second is the fastest.") } }
+    }
+}
+
+priv fn press_part(s: State, mut v: ui.View<Msg>) {
+    let pr = s.profile()
+    part(mut v, "press", "What to press") { mut v =>
+        if pr.follows_route { after(mut v, "new", "The button or key for the points you add.") }
+        line(mut v, "mouse", "Mouse button") { mut v => for b in MOUSE_BUTTONS { chip(mut v, b.1, b.1, pr.key == b.0, .PickKey(b.0)) } }
+        line(mut v, "keyboard", "or a key") { mut v =>
+            let can_hear = s.powers.hears_keys && s.pulse == .Still
+            if !pr.key.is_mouse() {
+                if can_hear { chip(mut v, "chosen", pr.key.name(), true, .HearClickedKey) } else { words(mut v, "chosen", pr.key.name(), STRONG, palette().text) }
+            }
+            button(mut v, "hear", if pr.key.is_mouse() { "Choose a key" } else { "Change" }, ButtonSpec { h: 32.0, enabled: can_hear, said: "Choose the key to press" }, .HearClickedKey)
+        }
+        line(mut v, "taps", if pr.follows_route { "At every point" } else { "Each time" }) { mut v =>
+            chip(mut v, "one", "Single", pr.taps == 1, .PickTaps(1))
+            chip(mut v, "two", "Double", pr.taps == 2, .PickTaps(2))
+            chip(mut v, "three", "Triple", pr.taps == 3, .PickTaps(3))
+        }
+    }
+}
+
+priv fn place_part(s: State, room: f32, mut v: ui.View<Msg>) {
+    let pr = s.profile()
+    part(mut v, "place", "Where") { mut v =>
+        line(mut v, "way", "Click") { mut v =>
+            chip(mut v, "pointer", "At the pointer", !pr.follows_route, .FollowRoute(false))
+            chip(mut v, "route", "At set points", pr.follows_route, .FollowRoute(true))
+        }
+        if pr.follows_route {
+            let can_learn = s.powers.knows_pointer && s.pulse == .Still
+            if !s.powers.knows_pointer { said_lines(mut v, "blind", "This desktop hides the pointer from programs, so points can only be typed: bloodclicker run --at X,Y", room, palette().caution) }
+            line(mut v, "learn", "Points") { mut v =>
+                if s.asking == .ClearRoute { sure(mut v, "Remove all points?", "Remove all", .ClearRoute) } else {
+                    button(mut v, "pick", "Add points", ButtonSpec { h: 32.0, enabled: can_learn }, .PickPoints)
+                    button(mut v, "record", "Record clicks", ButtonSpec { h: 32.0, enabled: can_learn }, .Record)
+                    if !pr.route.is_empty() { button(mut v, "clear", "Clear", ButtonSpec { push: .Quiet, h: 32.0, said: "Remove all points" }, .AskToClear) }
+                }
+            }
+            route_list(s, mut v)
+            if !pr.route.is_empty() { said_lines(mut v, "how", if s.powers.knows_pointer { "Click a position to move it, or its button to change it." } else { "Click a button to change it." }, room, palette().quiet) }
+            line(mut v, "timing", "Timing") { mut v =>
+                chip(mut v, "waits", "Wait at each point", pr.uses_route_waits, .UseRouteWaits(true))
+                chip(mut v, "even", "Same speed for all", !pr.uses_route_waits, .UseRouteWaits(false))
+            }
+            line(mut v, "scatter", "Spread") { mut v =>
+                entry(s, .Scatter, "Spread around each point, in pixels", .Fixed { pt: 64.0 }, mut v)
+                after(mut v, "unit", "pixels around each point")
+            }
+        }
+    }
+}
+
+priv const PLACE_W: f32 = 100.0
+priv const STEP_KEY_W: f32 = 98.0
+
+priv fn route_list(s: State, mut v: ui.View<Msg>) {
+    let p = palette()
+    let pr = s.profile()
+    if pr.route.is_empty() { return }
+    let shown = std.num.min(pr.route.len(), s.listed_steps)
+    let can_learn = s.powers.knows_pointer && s.pulse == .Still
+    let tight = is_narrow(v.width())
+    let frame = v.style(ui.Style { radius: RADIUS, border_w: 1.0, border: .Some(p.line), pad: ui.Insets.xy(if tight { 6.0 } else { 12.0 }, 6.0) })
+    let key_w = if tight { 88.0 } else { STEP_KEY_W }
+    if tight && pr.uses_route_waits {
+        v.row("heads", ui.Box {}) { mut v =>
+            v.space()
+            v.row("wait", ui.Box { w: .Fixed { pt: 142.0 } }) { mut v => after(mut v, "head", "Wait") }
+        }
+    }
+    v.col("steps", ui.Box { gap: 4.0, style: frame }) { mut v =>
+        for i in 0..shown {
+            let step = pr.route[i]
+            v.row_at("step", i, ui.Box { h: .Fixed { pt: 34.0 }, align: .Center, gap: if tight { 4.0 } else { 6.0 } }) { mut v =>
+                v.row("number", ui.Box { w: .Fixed { pt: if tight { 24.0 } else { 28.0 } } }) { mut v => after(mut v, "nth", "${i + 1}.") }
+                let place = fitted(mut v, "${step.x}, ${step.y}", BODY, PLACE_W - 8.0, .End)
+                if can_learn {
+                    word_button(mut v, "where", place, "Point ${i + 1} at ${step.x}, ${step.y}. Give it a new position", PLACE_W, .PickAgain(i))
+                } else { v.row("where", ui.Box { w: .Fixed { pt: PLACE_W }, pad: ui.Insets.xy(4.0, 0.0) }) { mut v => words(mut v, "place", place, BODY, p.text) } }
+                let key = fitted(mut v, short_key(step.key), STRONG, key_w - if tight { 8.0 } else { 32.0 }, .End)
+                button(mut v, "key", key, ButtonSpec { h: 28.0, w: .Fixed { pt: key_w }, said: "Point ${i + 1} presses ${step.key.name()}. Change it" }, .TurnStepKey(i))
+                v.space()
+                if pr.uses_route_waits {
+                    if !tight { after(mut v, "then", "wait") }
+                    typing_box(mut v, "wait", BoxWords { label: "Wait after point ${i + 1}, in milliseconds", hint: "0", text: s.wait_text(i) }, .Fixed { pt: 82.0 }, s.has_bad_wait(i)) { move t => .WaitTyped { step: i, text: move t } }
+                    after(mut v, "ms", "ms")
+                }
+                let said = "Remove point ${i + 1}"
+                if tight { cross_button(mut v, "drop", said, .RemoveStep(i)) } else { button(mut v, "drop", "Remove", ButtonSpec { push: .Quiet, h: 28.0, said }, .RemoveStep(i)) }
+            }
+        }
+        if pr.route.len() > shown {
+            v.row("rest", ui.Box { align: .Center, gap: 10.0 }) { mut v =>
+                after(mut v, "more", "and ${count_text(pr.route.len() - shown)} more")
+                if shown < MOST_LISTED_STEPS { button(mut v, "show", "Show more", ButtonSpec { push: .Quiet, h: 28.0, said: "Show more points" }, .ShowMoreSteps) }
+            }
+        }
+    }
+}
+
+priv fn start_part(s: State, mut v: ui.View<Msg>) {
+    let pr = s.profile()
+    part(mut v, "start", "Start key") { mut v =>
+        line(mut v, "key", "Key") { mut v =>
+            words(mut v, "name", pr.start.name(), STRONG, palette().text)
+            button(mut v, "hear", "Change", ButtonSpec { h: 32.0, enabled: s.powers.hears_keys && s.pulse == .Still, said: "Change the start key" }, .HearStartKey)
+        }
+        line(mut v, "way", "Keep going") { mut v =>
+            chip(mut v, "toggle", "Until pressed again", pr.trigger == .Toggle, .PickTrigger(.Toggle))
+            chip(mut v, "held", "While held down", pr.trigger == .Hold, .PickTrigger(.Hold))
+        }
+        line(mut v, "delay", "Wait first") { mut v =>
+            entry(s, .Delay, "Wait before the first click, in seconds", .Fixed { pt: 64.0 }, mut v)
+            after(mut v, "unit", "seconds")
+        }
+    }
+}
+
+priv fn stop_part(s: State, mut v: ui.View<Msg>) {
+    let pr = s.profile()
+    part(mut v, "stop", "Stop by itself") { mut v =>
+        line(mut v, "clicks", "After") { mut v =>
+            entry(s, .Clicks, "Stop after this many clicks", .Fixed { pt: 96.0 }, mut v)
+            after(mut v, "unit", if uses_keys(pr) { "presses" } else { "clicks" })
+            entry(s, .Seconds, "Stop after this many seconds", .Fixed { pt: 96.0 }, mut v)
+            after(mut v, "unit2", "seconds")
+        }
+        if s.powers.knows_pointer {
+            ticks(mut v) { mut v, inset =>
+                tick_row(mut v, "corner", "When the pointer goes into a corner of the screen", pr.corner_px > 0, inset, .ToggleCorner)
+                tick_row(mut v, "edge", "When the pointer hits the edge of the screen", pr.edge_px > 0, inset, .ToggleEdge)
+                tick_row(mut v, "moved", "When I move the mouse", pr.stops_when_moved, inset, .ToggleMoved)
+            }
+        }
+    }
+}
+
+priv fn tuning_part(s: State, mut v: ui.View<Msg>) {
+    let pr = s.profile()
+    part(mut v, "tuning", "Fine tuning") { mut v =>
+        line(mut v, "spread", "Random by up to") { mut v =>
+            entry(s, .Spread, "Random by up to, in percent", .Fixed { pt: 64.0 }, mut v)
+            after(mut v, "unit", "%")
+            if pr.spread_percent > 0 {
+                chip(mut v, "even", "Even", pr.feel == .Even, .PickFeel(.Even))
+                chip(mut v, "human", "Like a person", pr.feel == .Human, .PickFeel(.Human))
+            }
+        }
+        line(mut v, "hold", "Each press lasts") { mut v =>
+            entry(s, .Hold, "How long each press lasts, in percent of the time until the next click. Empty means a short press", .Fixed { pt: 64.0 }, mut v)
+            after(mut v, "unit", "% of the time until the next one")
+        }
+    }
+}
+
+/// What belongs to the program and not to one profile.
+priv fn app_part(s: State, room: f32, mut v: ui.View<Msg>) {
+    part(mut v, "app", "This app") { mut v =>
+        ticks(mut v) { mut v, inset => tick_row(mut v, "stay", "Keep running in the tray when I close the window", s.saved.stays_in_tray, inset, .ToggleTray) }
+        let left = if is_narrow(v.width()) { 0.0 } else { LABEL_W + 8.0 }
+        v.col("how", ui.Box { pad: ui.Insets { left } }) { mut v =>
+            said_lines(mut v, "said", "For all profiles. ${s.profile().start.name()} still works. To quit, right-click the tray icon.", room - left, palette().quiet)
+        }
+    }
+}
+
+priv fn listening(s: State, f: Frame, mut v: ui.View<Msg>) {
+    let p = palette()
+    let start = s.profile().start.name()
+    let (title, said) = match s.ear {
+        .StartKey => ("Press the new start key", if s.powers.hears_any_key { "Any key or extra mouse button works, also with Ctrl, Alt or Shift. Esc keeps the old one." } else { "Most keys work, also with Ctrl, Alt or Shift. Esc keeps the old one." })
+        .ClickedKey => ("Press the key to repeat", "Esc keeps the old one.")
+        .Points => if s.moving is .Some(ix) { ("Point at the new spot and press $start", "This moves point ${ix + 1}. Esc leaves it where it is.") } else { ("Point at a spot and press $start", "Every press adds a point. ${s.profile().route.len()} so far. Press Esc when you are done.") }
+        .Clicks | .Nothing => ("Recording your clicks", "Click through the steps at your own pace. Clicks on this window do not count. ${clicks_text(s.recorded)} so far. Press $start when you are done, or Esc to throw them away.")
+    }
+    let veil = v.style(ui.Style { bg: .Some(p.veil), overlay: true, fade_enter: true })
+    v.col("veil", ui.Box { w: .Fixed { pt: f.w }, h: .Fixed { pt: f.h }, align: .Center, justify: .Center, style: veil }) { mut v =>
+        let card = v.style(ui.Style { radius: 12.0, bg: .Some(p.panel), border_w: 1.0, border: .Some(p.line), pad: ui.Insets.xy(24.0, 22.0) })
+        v.col("card", ui.Box { w: .Fixed { pt: 420.0 }, gap: 12.0, style: card }) { mut v =>
+            v.describe_dialog()
+            if s.hears_in_window() { hear_in_window(mut v) }
+            v.describe_label(title)
+            let title_lines = wrapped(mut v, title, TITLE, 372.0, 2, .End)
+            lines_of(mut v, "title", title_lines, TITLE, p.text, 0.0)
+            v.col("said", ui.Box { gap: 6.0 }) { mut v =>
+                v.describe_live_polite()
+                said_lines(mut v, "lines", said, 372.0, p.quiet)
+                if s.ear == .Clicks && !s.profile().route.is_empty() { said_lines(mut v, "loss", "Once you are done, this replaces your ${points_text(s.profile().route.len())}.", 372.0, p.caution) }
+            }
+            v.row("buttons", ui.Box { justify: .End, gap: 8.0 }) { mut v =>
+                if s.ear == .Clicks { button(mut v, "cancel", "Cancel", ButtonSpec {}, .GiveUp) }
+                button(mut v, "done", if s.ear is .Points | .Clicks && s.moving.is_none() { "Done" } else { "Cancel" }, ButtonSpec {}, .StopListening)
+            }
+        }
+    }
+}
+
+pub fn pause_text(pause: click.Pause) -> str {
+    match pause {
+        .Nothing => ""
+        .PointerElsewhere => "Move the pointer to where it should click"
+        .FocusElsewhere => "Click the program that should get the keys"
+        .ButtonUp => "Let go of the mouse button"
+        .OffPoint { number } => "Move or minimize this window. It covers point $number"
+    }
+}
+
+/// What the icon next to the clock says when the pointer rests on it.
+pub fn tray_tip(s: State) -> str {
+    let key = s.acting().start.name()
+    if s.pulse is .Beating(t) && t.pause != .Nothing { return "Bloodclicker is waiting. ${pause_text(t.pause)}" }
+    if s.pulse is .Beating(_) { return if s.runs_by_hold { "Bloodclicker is clicking. Let go of $key to stop" } else { "Bloodclicker is clicking. $key stops it" } }
+    if !s.trouble().is_empty() { return "Bloodclicker cannot start. Open it to see why" }
+    if s.profile().trigger == .Hold { "Bloodclicker is ready. Hold $key to click" } else { "Bloodclicker is ready. $key starts it" }
+}

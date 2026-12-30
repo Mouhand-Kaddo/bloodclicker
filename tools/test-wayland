@@ -1,0 +1,19 @@
+#!/bin/sh
+set -eu
+root=$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd)
+if [ $# = 0 ]; then
+  command -v Hyprland >/dev/null && set -- hyprland
+  command -v sway >/dev/null && set -- "$@" sway
+fi
+[ $# -gt 0 ] || {
+  echo "test-wayland: neither Hyprland nor sway is installed here, so there is nothing to test on." >&2
+  exit 1
+}
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+"$root/tools/build"
+"$root/tools/build-driver" "$work/driver"
+for desktop in "$@"; do
+  echo "== $desktop"
+  env -u DISPLAY python3 "$root/tools/wayland_clicks.py" "$desktop" "$root/dist/bin/bloodclicker" "$work/driver"
+done

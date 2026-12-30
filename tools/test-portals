@@ -1,0 +1,28 @@
+#!/bin/sh
+set -eu
+root=$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd)
+[ $# -gt 0 ] || set -- kde gnome
+command -v docker >/dev/null || { echo "test-portals: needs Docker, because each desktop runs in a container of its own" >&2; exit 1; }
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+chmod 755 "$work"
+"$root/tools/build"
+"$root/tools/build-driver" "$work/driver"
+docker build --quiet --tag bloodclicker-portals - <"$root/tools/portals.dockerfile" >/dev/null
+for desktop in "$@"; do
+  (
+    status=0
+    docker run --rm --init --network none --shm-size 512m --volume "$root:/bloodclicker:ro" --volume "$work:/work:ro" bloodclicker-portals \
+      sh -c 'rm -rf /run/systemd/seats && mkdir -p /run/dbus && dbus-daemon --system --fork && exec setpriv --reuid tester --regid tester --init-groups env HOME=/home/tester PYTHONDONTWRITEBYTECODE=1 python3 -u /bloodclicker/tools/portal_clicks.py "$@"' \
+      portals "$desktop" /bloodclicker/dist/bin/bloodclicker /work/driver >"$work/$desktop.log" 2>&1 || status=$?
+    echo "$status" >"$work/$desktop.status"
+  ) &
+done
+wait
+failed=0
+for desktop in "$@"; do
+  echo "== $desktop"
+  cat "$work/$desktop.log"
+  [ "$(cat "$work/$desktop.status")" = 0 ] || failed=1
+done
+exit "$failed"

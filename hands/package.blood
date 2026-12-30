@@ -1,0 +1,22 @@
+Package {
+    name: "hands"
+    deps: [Dep { name: "click" }]
+    ffi: Ffi {
+        symbols: [
+            "SendInput", "GetAsyncKeyState", "GetCursorPos", "SetCursorPos", "GetSystemMetrics", "MapVirtualKeyW"
+            "WindowFromPoint", "GetForegroundWindow", "bloodclicker_*"
+        ]
+        windows: Link {
+            c_sources: ["tray.c", "screens.c", "driver.c", "own.c"]
+            include_dirs: ["."]
+            c_flags: ["-std=c23", "-DUNICODE", "-D_UNICODE", "-Wall", "-Wextra"]
+            libs: ["user32", "kernel32", "shell32", "gdi32"]
+        }
+        linux: Link {
+            c_sources: ["linux.c", "wayland.c", "ears.c", "bus.c", "ei.c", "portal.c", "patience.c", "permission.c", "shortcuts.c", "keynames.c", "program.c", "keeper.c"]
+            include_dirs: ["."]
+            c_flags: ["-std=gnu17", "-D_GNU_SOURCE", "-Wall", "-Wextra"]
+            libs: ["xcb", "xcb-xtest"]
+        }
+    }
+}
