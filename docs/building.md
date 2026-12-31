@@ -24,3 +24,5 @@ tools/install
 
 `tools/check` runs every lint, rule and test on Linux, and `tools/check.ps1` does on Windows. `tools/test-boat` really clicks on every
 Linux desktop that [linux.md](linux.md) names, in cloud sandboxes. [AGENTS.md](../AGENTS.md) has the rules.
+
+To use its click engine in another Blood project, read [click-engine.md](click-engine.md).

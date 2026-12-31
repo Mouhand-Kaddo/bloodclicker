@@ -1,6 +1,6 @@
 namespace site
 
-pub const ADDRESS: str = "https://mouhand-kaddo.github.io/bloodclicker/"
+pub const ADDRESS: str = "https://bloodclicker.bloodpkgs.org/"
 pub const SOURCE: str = "https://github.com/Mouhand-Kaddo/bloodclicker"
 /// The release that the download buttons get.
 pub const RELEASE: str = "0.1.0"
