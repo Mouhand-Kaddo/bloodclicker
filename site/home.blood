@@ -1,0 +1,97 @@
+namespace site
+
+priv fn button(to: str, name: str, class: str) -> Html {
+    item([el("a", [("class", class.clone()), ("href", to.clone())], [text(name)])])
+}
+
+priv fn software() -> str {
+    """
+    {"@context":"https://schema.org","@type":"SoftwareApplication","name":"Bloodclicker","description":"A free, open source auto clicker for Windows and Linux, with Wayland support.","url":"$ADDRESS","image":"${ADDRESS}card.png","applicationCategory":"UtilitiesApplication","operatingSystem":"Windows 11, Linux","softwareVersion":"$RELEASE","downloadUrl":"$SOURCE/releases/latest","license":"$SOURCE/blob/main/LICENSE","offers":{"@type":"Offer","price":"0","priceCurrency":"USD"}}
+    """
+}
+
+priv fn strip() -> Html {
+    el("button", [("class", "pulse"), ("type", "button")], [
+        el("canvas", [("aria-hidden", "true")], [])
+        el("span", [("class", "wide words")], [text(pulse.Strip.new().words(0.0))])
+    ])
+}
+
+priv fn picture() -> Html {
+    el("div", [("class", "wide shot")], [lone("img", [
+        ("src", "window.webp")
+        ("srcset", "window-small.webp 780w, window.webp 1880w")
+        ("sizes", "(min-width: 75rem) 72rem, 95vw")
+        ("width", "1880")
+        ("height", "1360")
+        ("alt", "The Bloodclicker window, clicking 250 times a second, with settings for speed, button, place, start key and limits")
+    ])])
+}
+
+pub fn home() -> Page {
+    let windows = download("windows-x86_64.zip")
+    let debian = download("linux-x86_64.deb")
+    let linux = download("linux-x86_64.tar.gz")
+    let top = el("main", [], [
+        el("section", [("class", "wide opening")], [
+            el("h1", [], [text("A free auto clicker for Windows and Linux")])
+            p([text("Set a speed, press F6, and it clicks until you press F6 again. Works on Wayland too.")])
+            el("ul", [("class", "downloads")], [
+                button(windows, "Download for Windows", "main")
+                button(debian, "Download for Ubuntu and Debian", "other")
+                button(linux, "Other Linux", "other")
+            ])
+            el("p", [("class", "small")], [text("Open source, no ads, no account. "), link("#install", "How to install it")])
+        ])
+        strip()
+    ])
+    let rest = group([
+        picture()
+        facts("features", "What it can do", [
+            fact("Any speed", [
+                text("From one click a month to 10,000 a second. A test window received 5,000 a second. ")
+                link("$SOURCE/blob/main/docs/benchmark.md", "See all results")
+            ])
+            fact("Any button or key", [text("All five mouse buttons, or a key on the keyboard. Single, double or triple clicks.")])
+            fact("Where you want", [text("At the pointer, or at a list of points one after the other.")])
+            fact("Stops by itself", [text("After some clicks or some time, at a screen corner, or when you move the mouse.")])
+            fact("Saved profiles", [text("Keep your settings for each game or task.")])
+            fact("Command line", [text("Start it from a terminal or a script, with results as JSON.")])
+        ])
+        facts("install", "Install it", [
+            fact("Windows 11", [
+                text("Unpack "), link(windows, "the zip"), text(" and open "), code("bloodclicker.exe"), text(". Or use ")
+                link("https://github.com/Mouhand-Kaddo/scoop-bloodclicker", "Scoop"), text(".")
+            ])
+            fact("Ubuntu 24.04, Debian 13 and newer", [
+                text("Get "), link(debian, "the .deb"), text(", then run:"), command("sudo apt install ./bloodclicker-*.deb")
+            ])
+            fact("Other Linux", [
+                text("Unpack "), link(linux, "the .tar.gz"), text(" and run "), code("tools/install"), text(" in it.")
+            ])
+            fact("KDE and GNOME", [text("They ask for your permission first. "), link("wayland/", "See what to press")])
+        ])
+        facts("questions", "Common questions", [
+            fact("Why does Windows warn me?", [
+                text("The program is not signed, so Windows does not know the publisher. If you trust it, choose More info, then Run anyway.")
+            ])
+            fact("Does it work in games?", [
+                text("Often. Many games miss very fast clicks, so start slow. Some online games ban auto clickers, so check the rules first.")
+            ])
+            fact("Why does it not click in one program?", [
+                text("On Windows, that program may run as administrator. Run Bloodclicker as administrator too.")
+            ])
+            fact("Is there a Mac version?", [
+                text("No, only Windows and Linux. "), link("compare/", "Compare it with others"), text(", one of which runs on a Mac.")
+            ])
+        ])
+    ])
+    Page {
+        path: ""
+        title: "Bloodclicker: free auto clicker for Windows and Linux"
+        description: "Free, open source auto clicker for Windows and Linux, X11 and Wayland. Any speed up to 10,000 clicks a second, any mouse button or key, saved profiles."
+        top, rest
+        has_strip: true
+        data: .Some(software())
+    }
+}

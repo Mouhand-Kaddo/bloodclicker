@@ -20,3 +20,4 @@ packages install -y -qq clang-19 lld-19 unzip curl fonts-dejavu-core \
   shellcheck mesa-vulkan-drivers xvfb x11-xserver-utils >/dev/null
 as_root ln -sf /usr/bin/clang-19 /usr/local/bin/clang
 as_root ln -sf /usr/bin/ld.lld-19 /usr/local/bin/ld.lld
+as_root ln -sf /usr/bin/wasm-ld-19 /usr/local/bin/wasm-ld

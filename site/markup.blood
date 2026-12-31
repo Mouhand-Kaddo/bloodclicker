@@ -1,0 +1,58 @@
+namespace site
+
+/// A finished piece of a page. Text gets in only through `text` and `el`, which escape it.
+pub struct Html { priv markup: str }
+
+/// `t` with everything that means something in HTML made harmless.
+priv fn escaped(t: str) -> str {
+    t.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace("\"", "&quot;")
+}
+
+pub fn text(t: str) -> Html { Html { markup: escaped(t) } }
+
+priv fn joined(children: [Html]) -> str {
+    let all = ""
+    for child in children { all.push(child.markup) }
+    all
+}
+
+/// Everything in a row, without an element around it.
+pub fn group(children: [Html]) -> Html { Html { markup: joined(children) } }
+
+priv fn opening(name: str, attributes: [(str, str)]) -> str {
+    let tag = "<$name"
+    for a in attributes { tag.push(" ${a.0}=\"${escaped(a.1)}\"") }
+    tag.push(">")
+    tag
+}
+
+/// An element, such as `el("p", [("class", "small")], [text("Hello")])`.
+pub fn el(name: str, attributes: [(str, str)], children: [Html]) -> Html {
+    Html { markup: "${opening(name, attributes)}${joined(children)}</$name>" }
+}
+
+/// An element that never has anything in it, such as `img`.
+pub fn lone(name: str, attributes: [(str, str)]) -> Html { Html { markup: opening(name, attributes) } }
+
+/// Style rules, or data for search engines. Only for text from this repository, because nothing is escaped.
+priv fn verbatim(name: str, attributes: [(str, str)], inside: str) -> Html {
+    Html { markup: "${opening(name, attributes)}$inside</$name>" }
+}
+
+pub fn h2(t: str) -> Html { el("h2", [], [text(t)]) }
+pub fn h3(t: str) -> Html { el("h3", [], [text(t)]) }
+pub fn p(children: [Html]) -> Html { el("p", [], children) }
+pub fn code(t: str) -> Html { el("code", [], [text(t)]) }
+pub fn command(t: str) -> Html { el("pre", [], [code(t)]) }
+pub fn link(to: str, t: str) -> Html { el("a", [("href", to.clone())], [text(t)]) }
+pub fn item(children: [Html]) -> Html { el("li", [], children) }
+
+/// A heading with a short answer under it.
+pub fn fact(heading: str, answer: [Html]) -> Html {
+    el("div", [], [el("dt", [], [text(heading)]), el("dd", [], answer)])
+}
+
+/// A titled part of a page, with facts side by side.
+pub fn facts(id: str, heading: str, all: [Html]) -> Html {
+    el("section", [("class", "wide part"), ("id", id.clone())], [h2(heading), el("dl", [("class", "facts")], all)])
+}

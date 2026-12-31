@@ -1,4 +1,4 @@
 Workspace {
-    members: ["click", "hands", "app"]
+    members: ["click", "hands", "app", "pulse", "site"]
     toolchain: "0.0.28"
 }

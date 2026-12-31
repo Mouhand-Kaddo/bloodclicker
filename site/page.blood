@@ -1,0 +1,122 @@
+namespace site
+
+pub const ADDRESS: str = "https://mouhand-kaddo.github.io/bloodclicker/"
+pub const SOURCE: str = "https://github.com/Mouhand-Kaddo/bloodclicker"
+/// The release that the download buttons get.
+pub const RELEASE: str = "0.1.0"
+
+pub fn download(ending: str) -> str { "$SOURCE/releases/download/v$RELEASE/bloodclicker-$RELEASE-$ending" }
+
+pub struct Page {
+    /// Its folder, such as `wayland/`. The home page has none.
+    path: str
+    title: str
+    description: str
+    /// What is on the red ground at the top.
+    top: Html
+    rest: Html
+    /// Whether it has the strip that measures clicks.
+    has_strip: bool = false
+    /// Data that tells search engines what the program is.
+    data: Option<str> = .None
+}
+
+/// How this page reaches the home page.
+priv fn Page.up(page: Page) -> str { if page.path.is_empty() { "./" } else { "../" } }
+
+priv fn Page.menu_link(page: Page, path: str, name: str) -> Html {
+    let to = "${page.up()}$path"
+    if page.path == path { return el("a", [("href", to), ("aria-current", "page")], [text(name)]) }
+    link(to, name)
+}
+
+priv fn Page.header(page: Page) -> Html {
+    let icon = lone("img", [("src", "${page.up()}icon.svg"), ("width", "32"), ("height", "32"), ("alt", "")])
+    el("header", [("class", "wide top")], [
+        el("a", [("class", "home"), ("href", page.up())], [icon, text("Bloodclicker")])
+        page.menu_link("wayland/", "Wayland guide")
+        page.menu_link("compare/", "Compare")
+        link(SOURCE, "GitHub")
+    ])
+}
+
+priv fn footer() -> Html {
+    el("footer", [("class", "foot")], [el("div", [("class", "wide")], [
+        el("span", [], [text("Bloodclicker is free and open source. This page is written in Blood too.")])
+        link(SOURCE, "Source code")
+        link("$SOURCE/issues", "Report a problem")
+    ])])
+}
+
+priv fn meta(name: str, content: str) -> Html { lone("meta", [("name", name.clone()), ("content", content.clone())]) }
+priv fn shared(property: str, content: str) -> Html { lone("meta", [("property", property.clone()), ("content", content.clone())]) }
+
+priv fn Page.head(page: Page, style: str) -> Html {
+    let here = "$ADDRESS${page.path}"
+    let parts: Vec<Html> = [
+        lone("meta", [("charset", "utf-8")])
+        meta("viewport", "width=device-width, initial-scale=1")
+        el("title", [], [text(page.title)])
+        meta("description", page.description)
+        lone("link", [("rel", "canonical"), ("href", here.clone())])
+        lone("link", [("rel", "icon"), ("href", "${page.up()}icon.svg"), ("type", "image/svg+xml")])
+        meta("theme-color", "#b3181e")
+        shared("og:type", "website")
+        shared("og:site_name", "Bloodclicker")
+        shared("og:title", page.title)
+        shared("og:description", page.description)
+        shared("og:url", here)
+        shared("og:image", "${ADDRESS}card.png")
+        shared("og:image:alt", "Bloodclicker, a free auto clicker for Windows and Linux")
+        meta("twitter:card", "summary_large_image")
+        verbatim("style", [], style)
+    ]
+    if page.data is .Some(data) { parts.push(verbatim("script", [("type", "application/ld+json")], data)) }
+    if page.has_strip {
+        parts.push(lone("link", [("rel", "preload"), ("href", "pulse.wasm"), ("as", "fetch"), ("crossorigin", "")]))
+        parts.push(el("script", [("src", "pulse.js"), ("type", "module")], []))
+        parts.push(verbatim("noscript", [], "<style>.pulse{display:none}</style>"))
+    }
+    el("head", [], parts)
+}
+
+/// The whole file. `style` goes into the page itself, so that nothing has to load before it shows.
+pub fn Page.file(page: Page, style: str) -> str {
+    let body = el("body", [], [
+        el("div", [("class", "blood")], [page.header(), page.top.clone()])
+        page.rest.clone()
+        footer()
+    ])
+    let html = el("html", [("lang", "en")], [page.head(style), body])
+    "<!DOCTYPE html>\n${html.markup}\n"
+}
+
+/// The red ground of a page that is mostly text.
+priv fn article_top(heading: str, lead: str) -> Html {
+    el("main", [("class", "wide article")], [el("h1", [], [text(heading)]), p([text(lead)])])
+}
+
+/// What the web server shows for an address that does not exist. It can be shown at any depth, so its links are whole.
+pub fn missing_page(style: str) -> str {
+    let head = el("head", [], [
+        lone("meta", [("charset", "utf-8")])
+        meta("viewport", "width=device-width, initial-scale=1")
+        meta("robots", "noindex")
+        el("title", [], [text("Page not found: Bloodclicker")])
+        verbatim("style", [], style)
+    ])
+    let body = el("body", [("class", "blood")], [el("main", [("class", "wide article")], [
+        el("h1", [], [text("There is no page here")])
+        p([text("The address may be mistyped. "), link(ADDRESS, "Go to the Bloodclicker page")])
+    ])])
+    let html = el("html", [("lang", "en")], [head, body])
+    "<!DOCTYPE html>\n${html.markup}\n"
+}
+
+/// The list of pages that search engines read.
+pub fn sitemap(pages: [Page]) -> str {
+    let list = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<urlset xmlns=\"http://www.sitemaps.org/schemas/sitemap/0.9\">\n"
+    for page in pages { list.push("<url><loc>$ADDRESS${page.path}</loc></url>\n") }
+    list.push("</urlset>\n")
+    list
+}

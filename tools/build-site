@@ -1,0 +1,9 @@
+#!/bin/sh
+set -eu
+. "$(dirname -- "$0")/env"
+cd "$root"
+rm -rf dist/site
+mkdir -p dist/site
+blood run site.main -- site/static dist/site
+blood build pulse.pulse_size -o dist/site/pulse.wasm --emit cdylib --target wasm32-unknown-unknown --opt z --lto full
+echo "Built dist/site"
