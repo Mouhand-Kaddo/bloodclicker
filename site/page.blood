@@ -4,6 +4,8 @@ pub const ADDRESS: str = "https://mouhand-kaddo.github.io/bloodclicker/"
 pub const SOURCE: str = "https://github.com/Mouhand-Kaddo/bloodclicker"
 /// The release that the download buttons get.
 pub const RELEASE: str = "0.1.0"
+/// Shows Google Search Console whose site this is. Without it, the owner loses access there.
+priv const GOOGLE_PROOF: str = "c-RjnxYIuvmdYFGw_eXNx-ZGgicoywBe0WRmz7epzqQ"
 
 pub fn download(ending: str) -> str { "$SOURCE/releases/download/v$RELEASE/bloodclicker-$RELEASE-$ending" }
 
@@ -71,6 +73,7 @@ priv fn Page.head(page: Page, style: str) -> Html {
         meta("twitter:card", "summary_large_image")
         verbatim("style", [], style)
     ]
+    if page.path.is_empty() { parts.push(meta("google-site-verification", GOOGLE_PROOF)) }
     if page.data is .Some(data) { parts.push(verbatim("script", [("type", "application/ld+json")], data)) }
     if page.has_strip {
         parts.push(lone("link", [("rel", "preload"), ("href", "pulse.wasm"), ("as", "fetch"), ("crossorigin", "")]))

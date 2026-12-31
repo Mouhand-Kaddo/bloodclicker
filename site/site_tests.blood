@@ -17,6 +17,10 @@ test "every page says what it is" {
     }
 }
 
+test "Google finds its proof on the home page" {
+    assert count(home().file(""), "<meta name=\"google-site-verification\" content=\"$GOOGLE_PROOF\">") == 1
+}
+
 test "links inside the site lead to a page and a place on it" {
     let places: Vec<str> = []
     for page in pages() {
