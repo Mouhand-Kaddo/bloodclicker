@@ -1,0 +1,94 @@
+/// The strip on the website that measures how fast somebody clicks. It runs in the browser, as WebAssembly.
+namespace pulse
+
+pub const SECONDS: f64 = 5.0
+priv const REST_SECONDS: f64 = 1.5
+priv const KEPT: u64 = 2048
+priv const NARROWEST_BEAT: f64 = 18.0
+priv const BEATS_ACROSS: f64 = 60.0
+
+/// One measurement. Its layout is fixed because the browser keeps it in memory between calls. All zeros means nobody clicked yet.
+@repr(C)
+pub struct Strip {
+    started: f64
+    clicks: u32
+    kept: u32
+    /// When the clicks came, in seconds after the first. Clicks too close together to tell apart on a screen share one entry.
+    beats: [f32; 2048]
+}
+
+pub fn Strip.new() -> Strip { Strip { started: 0.0, clicks: 0, kept: 0, beats: [0.0; 2048] } }
+
+/// Whether the five seconds are running at `now`.
+pub fn Strip.is_running(s: Strip, now: f64) -> bool { s.clicks > 0 && now - s.started < SECONDS }
+
+/// Counts a click. The first one starts the time. Right after the end it counts nothing, so that nobody starts anew by accident.
+pub fn Strip.click(mut s: Strip, now: f64) {
+    if s.clicks > 0 && now - s.started >= SECONDS + REST_SECONDS { s.clicks = 0 }
+    if s.clicks == 0 {
+        s.started = now
+        s.kept = 0
+    }
+    let at = std.num.max(now - s.started, 0.0)
+    if at >= SECONDS { return }
+    s.clicks += 1
+    let next = s.kept.to_u64()
+    let apart = SECONDS / KEPT.to_f64()
+    if next < KEPT && (next == 0 || at - s.beats[next - 1].to_f64() >= apart) {
+        s.beats[next] = at.to_f32()
+        s.kept += 1
+    }
+}
+
+priv fn put(mut points: [f32], mut used: u64, x: f64, y: f64) {
+    if used + 2 > points.len() { return }
+    points[used] = x.to_f32()
+    points[used + 1] = y.to_f32()
+    used += 2
+}
+
+/// Writes the heartbeat line as x, y, x, y and says how many numbers that took.
+pub fn Strip.outline(s: Strip, now: f64, width: f64, height: f64, mut points: [f32]) -> u64 {
+    if s.clicks == 0 { return 0 }
+    let used: u64 = 0
+    let middle = height * 0.6
+    let beat = std.num.max(NARROWEST_BEAT, width / BEATS_ACROSS)
+    let end = std.num.clamp((now - s.started) / SECONDS, 0.0, 1.0) * width
+    put(mut points, mut used, 0.0, middle)
+    let last = end
+    for i in 0..s.kept.to_u64() {
+        let x = s.beats[i].to_f64() / SECONDS * width
+        let room = if i + 1 < s.kept.to_u64() { s.beats[i + 1].to_f64() / SECONDS * width - x } else { beat }
+        let reach = std.num.min(beat, room)
+        put(mut points, mut used, x, middle)
+        put(mut points, mut used, x + reach * 0.3, height * 0.1)
+        put(mut points, mut used, x + reach * 0.65, height * 0.86)
+        put(mut points, mut used, x + reach, middle)
+        last = std.num.max(last, x + reach)
+    }
+    put(mut points, mut used, last, middle)
+    used
+}
+
+priv fn grouped(n: u64) -> str {
+    if n < 1000 { return "$n" }
+    let rest = n % 1000
+    let zeros = if rest < 10 { "00" } else if rest < 100 { "0" } else { "" }
+    "${n / 1000},$zeros$rest"
+}
+
+priv fn counted(n: u32) -> str { if n == 1 { "1 click" } else { "${grouped(n.to_u64())} clicks" } }
+
+priv fn rate(clicks: u32) -> str {
+    let tenths = clicks.to_u64() * 10 / SECONDS.to_u64()
+    if tenths % 10 == 0 { grouped(tenths / 10) } else { "${grouped(tenths / 10)}.${tenths % 10}" }
+}
+
+/// What the strip says at `now`.
+pub fn Strip.words(s: Strip, now: f64) -> str {
+    if s.clicks == 0 { return "How fast can you click? Click here for 5 seconds." }
+    let gone = now - s.started
+    if gone < SECONDS { return "${counted(s.clicks)}, ${(SECONDS - gone).ceil().to_u64()} seconds left" }
+    let again = if gone >= SECONDS + REST_SECONDS { " Click to try again." } else { "" }
+    "${counted(s.clicks)} in 5 seconds: ${rate(s.clicks)} a second. Bloodclicker can be set to 10,000.$again"
+}

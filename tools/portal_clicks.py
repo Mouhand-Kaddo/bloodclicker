@@ -352,7 +352,7 @@ class PortalTest(Test):
         self.window.take()
 
     def toggle_shortcut(self):
-        """The way out of the README for a GNOME that does not pass the start key on."""
+        """The way out of docs/linux.md for a GNOME that does not pass the start key on."""
         said = json.loads(self.clicker.output("check", "--json"))
         self.checks.that("the start key is said to be unheard", said["clicks"] and not said["hears_keys"], said)
         run = self.clicker.run("--cps 20")
@@ -363,7 +363,7 @@ class PortalTest(Test):
         run.send_signal(signal.SIGINT)
         report(run, 5)
         self.start_shortcut_of_readme()
-        self.stops_after("through the shortcut of the README", lambda: None)
+        self.stops_after("through the shortcut of docs/linux.md", lambda: None)
         self.portal_window()
 
     def start_shortcut_of_readme(self) -> subprocess.Popen:

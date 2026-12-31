@@ -1,0 +1,73 @@
+namespace site
+
+priv fn choice(situation: str, answer: [Html]) -> Html {
+    item([el("strong", [], [text("$situation: ")]), group(answer)])
+}
+
+priv fn row(feature: str, cells: [str; 4]) -> Html {
+    let parts: Vec<Html> = [el("th", [("scope", "row")], [text(feature)])]
+    for cell in cells { parts.push(el("td", [], [text(cell)])) }
+    el("tr", [], parts)
+}
+
+priv fn table() -> Html {
+    let names = [el("th", [("scope", "col")], [text(name)]) for name in ["Feature", "Bloodclicker", "OP Auto Clicker", "Blur Auto Clicker", "XClicker"]]
+    let rows = [
+        row("Works on", ["Windows 11, Linux on X11 and Wayland", "Windows, macOS, Android, Chrome", "Windows", "Linux on X11"])
+        row("Fastest setting", ["10,000 clicks a second", "Not stated", "500 a second. 1,000 is possible, not recommended", "1 ms between clicks. Its maker got about 750 a second"])
+        row("Mouse buttons", ["Left, right, middle, back, forward", "Left, right, middle", "Left, right, middle", "Left, right, middle"])
+        row("Presses keys", ["Yes", "Not listed", "Yes", "Not listed"])
+        row("Places to click", ["Pointer, or a list of points", "Pointer, or one point. A separate program does several", "Pointer, or a chosen spot", "Pointer, or one point"])
+        row("Varies the timing", ["Yes", "Not listed", "Yes", "Yes"])
+        row("Stops at a corner", ["Yes, but on Wayland only with Hyprland", "Not listed", "Yes", "Not listed"])
+        row("Command line", ["Yes", "Not listed", "Not listed", "Not listed"])
+        row("License", ["MIT", "“Free and Open Source”, license not named", "GPL-3.0", "GPL-3.0"])
+    ]
+    el("div", [("class", "scroll"), ("tabindex", "0"), ("role", "region"), ("aria-label", "Comparison table")], [
+        el("table", [], [el("thead", [], [el("tr", [], names)]), el("tbody", [], rows)])
+    ])
+}
+
+pub fn compare() -> Page {
+    let rest = el("article", [("class", "wide text")], [
+        h2("Which one should you use?")
+        el("ul", [], [
+            choice("On a Mac, an Android phone or a Chromebook", [text("OP Auto Clicker.")])
+            choice("On Linux with Wayland", [
+                text("Bloodclicker. XClicker reaches only some windows there. "), link("../wayland/", "Why that is")
+            ])
+            choice("On Linux with X11", [text("XClicker or Bloodclicker. XClicker has been around for longer.")])
+            choice("On Windows, with an installer", [text("Blur. It also has many more users than Bloodclicker.")])
+            choice("On Windows, for more than 500 clicks a second, several points or scripts", [text("Bloodclicker.")])
+            choice("On Windows, for something simple", [text("any of the three.")])
+        ])
+        h2("Side by side")
+        table()
+        p([
+            text("This is what each project says about itself, read on December 31, 2026. “Not listed” means its page does not mention it, so it may still have it. Sources: ")
+            link("https://www.opautoclicker.com/", "OP Auto Clicker"), text(", ")
+            link("https://github.com/Blur009/Blur-AutoClicker", "Blur Auto Clicker"), text(", ")
+            link("https://github.com/robiot/xclicker", "XClicker"), text(".")
+        ])
+        h2("Does top speed matter?")
+        p([
+            text("Rarely. Many games look at the mouse once per frame and miss faster clicks. ")
+            link("$SOURCE/blob/main/docs/benchmark.md", "Our own measurements"), text(" include the runs that failed.")
+        ])
+        h2("Where Bloodclicker falls short")
+        el("ul", [], [
+            item([text("It is new, so far fewer people have used it.")])
+            item([text("Its files are not signed, so Windows may warn you.")])
+            item([text("It has no macOS version, no Windows installer and no translations.")])
+            item([text("It needs a recent Linux, such as Ubuntu 24.04 or Debian 13.")])
+        ])
+        p([link("../#install", "Install Bloodclicker"), text(", or tell us "), link("$SOURCE/issues", "what we got wrong here"), text(".")])
+    ])
+    Page {
+        path: "compare/"
+        title: "Auto clickers compared: Bloodclicker, OP, Blur and XClicker"
+        description: "An honest comparison of four free auto clickers: Bloodclicker, OP Auto Clicker, Blur Auto Clicker and XClicker. Systems, speed, features and license."
+        top: article_top("Four free auto clickers compared", "We make Bloodclicker. We also say when another one is the better choice.")
+        rest
+    }
+}

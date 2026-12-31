@@ -1,0 +1,53 @@
+namespace site
+
+priv fn count(t: str, part: str) -> u64 { t.split(part).len() - 1 }
+
+test "text cannot become markup" {
+    let sly = el("a", [("href", "\"><script>")], [text("<b>&\"")])
+    assert sly.markup == "<a href=\"&quot;&gt;&lt;script&gt;\">&lt;b&gt;&amp;&quot;</a>"
+}
+
+test "every page says what it is" {
+    for page in pages() {
+        let file = page.file("")
+        assert count(file, "<h1>") == 1
+        assert count(file, "<link rel=\"canonical\" href=\"$ADDRESS${page.path}\">") == 1
+        assert page.title.len() <= 60
+        assert page.description.len() >= 50 && page.description.len() <= 160
+    }
+}
+
+test "links inside the site lead to a page and a place on it" {
+    let places: Vec<str> = []
+    for page in pages() {
+        places.push("$ADDRESS${page.path}")
+        for piece in page.file("").split(" id=\"") {
+            let id = piece.split("\"")[0].clone()
+            places.push("$ADDRESS${page.path}#$id")
+        }
+    }
+    for page in pages() {
+        for piece in page.file("").split("<a ") {
+            if !piece.contains("href=\"") { continue }
+            let to = piece.split("href=\"")[1].split("\"")[0].clone()
+            if to.starts_with("https://") || piece.starts_with("<!DOCTYPE") { continue }
+            let whole = if to.starts_with("../") { "$ADDRESS${to.replace("../", "")}" }
+                else { "$ADDRESS${page.path}${to.replace("./", "")}" }
+            assert places.contains(whole)
+        }
+    }
+}
+
+test "the site is written in full" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/from")?
+        std.sys.write_text("/from/style.css", "a {\n  color: red;\n}\n")?
+        std.sys.write_text("/from/icon.svg", "<svg/>")?
+        write_site("/from", "/to")?
+        assert std.sys.Fs.read_text("/to/wayland/index.html")?.contains("<style>a {color: red;}</style>")
+        assert std.sys.Fs.read_text("/to/icon.svg")? == "<svg/>"
+        assert !std.sys.Fs.exists("/to/style.css")?
+        assert count(std.sys.Fs.read_text("/to/sitemap.xml")?, "<loc>") == pages().len()
+        assert std.sys.Fs.read_text("/to/404.html")?.contains("noindex")
+    }
+}

@@ -1,0 +1,30 @@
+name: site
+on:
+  push:
+    branches: [main]
+    paths: ["site/**", "pulse/**", "tools/build-site", "workspace.blood", ".github/workflows/site.yml"]
+  workflow_dispatch:
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+concurrency:
+  group: site
+jobs:
+  publish:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    environment:
+      name: github-pages
+      url: ${{ steps.publish.outputs.page_url }}
+    steps:
+      - uses: actions/checkout@v4
+      - run: tools/setup-ubuntu
+      - run: tools/setup
+      - run: tools/build-site
+      - uses: actions/configure-pages@v5
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: dist/site
+      - id: publish
+        uses: actions/deploy-pages@v4

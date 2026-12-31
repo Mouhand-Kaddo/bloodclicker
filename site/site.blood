@@ -1,0 +1,37 @@
+/// The website. `site.main FROM TO` writes every page into the folder TO, with the style of the folder FROM.
+namespace site
+
+pub fn pages() -> Vec<Page> { [home(), wayland(), compare()] }
+
+/// Style rules without the line breaks and the spaces that start each line.
+priv fn tight(style: str) -> str {
+    let all = ""
+    for line in style.lines() { all.push(line.trim()) }
+    all
+}
+
+pub fn write_site(from: str, to: str) needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let style = tight(std.sys.Fs.read_text("$from/style.css")?)
+    let all = pages()
+    for page in all {
+        std.sys.Fs.make_dir_all("$to/${page.path}")?
+        std.sys.write_text("$to/${page.path}index.html", page.file(style))?
+    }
+    std.sys.write_text("$to/404.html", missing_page(style))?
+    std.sys.write_text("$to/sitemap.xml", sitemap(all))?
+    for entry in std.sys.Fs.list(from)? {
+        if entry.name != "style.css" { let _ = std.sys.Fs.copy_file("$from/${entry.name}", "$to/${entry.name}")? }
+    }
+}
+
+pub fn main() -> u8 fails { std.sys.IoError, std.Malformed } {
+    provide { std.sys.Host } {
+        let words = std.os.args()
+        if words.len() != 2 {
+            std.sys.Stdio.eprintln("Say which folder to read and which to write: site/static dist/site")
+            return 2
+        }
+        write_site(words[0], words[1])?
+    }
+    0
+}

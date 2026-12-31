@@ -1,0 +1,72 @@
+namespace site
+
+pub fn wayland() -> Page {
+    let rest = el("article", [("class", "wide text")], [
+        h2("Why your old auto clicker stopped")
+        p([
+            text("Wayland does not let one program click in another by default. Clickers made for X11, such as XClicker or ")
+            code("xdotool"), text(", reach only older programs that run through XWayland.")
+        ])
+        p([text("Not sure which one you have? This prints "), code("wayland"), text(" or "), code("x11"), text(":")])
+        command("echo $$XDG_SESSION_TYPE")
+        h2("With a window: Bloodclicker")
+        p([
+            text("Bloodclicker is our own free auto clicker. On these desktops it needs no root to click. ")
+            link("../#install", "Install it"), text(", open it, set a speed and press F6.")
+        ])
+        h3("KDE Plasma 6")
+        p([text("KDE asks once whether Bloodclicker may control the mouse and keyboard. Press Allow.")])
+        h3("GNOME 48 and newer")
+        p([text("GNOME asks twice on the first start:")])
+        el("ol", [], [
+            item([text("For the start key, press Add.")])
+            item([text("Turn on Allow Remote Interaction, then press Share.")])
+        ])
+        h3("GNOME 46, as in Ubuntu 24.04")
+        p([text("This version does not pass the start key on to apps. Make a shortcut instead:")])
+        el("ol", [], [
+            item([text("Open Settings, Keyboard, View and Customize Shortcuts, Custom Shortcuts.")])
+            item([text("Add one with the name "), code("Bloodclicker"), text(" and the command "), code("bloodclicker toggle"), text(".")])
+            item([text("Set it to F6.")])
+        ])
+        h3("sway and Hyprland")
+        p([text("Nothing asks for permission. On Hyprland 0.53, F6 needs this line in "), code("hyprland.conf"), text(":")])
+        command("bind = , F6, exec, bloodclicker toggle")
+        h3("Limits on Wayland")
+        el("ul", [], [
+            item([text("Outside Hyprland, Bloodclicker cannot see where the pointer is. Stopping at a corner, or when you move the mouse, does not work there.")])
+            item([text("On KDE and GNOME, a run ends a few seconds after the screen locks.")])
+            item([
+                text("Some games and virtual machines take all shortcuts for themselves. Run "), code("bloodclicker toggle")
+                text(" in a terminal to stop it then.")
+            ])
+        ])
+        p([link("$SOURCE/blob/main/docs/linux.md", "Other desktops, tested versions and more help")])
+        h2("In a script: ydotool")
+        p([
+            link("https://github.com/ReimuNotMoe/ydotool", "ydotool")
+            text(" acts as a new mouse, so it does not depend on your desktop. It has no window or start key, and its background service usually needs root.")
+        ])
+        p([
+            text("The commands depend on the version. Ubuntu 26.04 has 1.0.4. With its service "), code("ydotoold")
+            text(" running, this makes 100 left clicks at 10 a second:")
+        ])
+        command("ydotool click --repeat 100 --next-delay 50 0xC0")
+        p([text("The delay counts twice for each click, so 50 milliseconds gives 10 clicks a second.")])
+        p([
+            text("Ubuntu 24.04 and Debian 12 have the older 0.1.8, where a left click is "), code("ydotool click 1")
+            text(". The command above is for the newer one and does not work there.")
+        ])
+        p([text("On X11 you have more choices: "), link("../compare/", "see how the auto clickers compare"), text(".")])
+    ])
+    Page {
+        path: "wayland/"
+        title: "Auto clicker for Wayland: what works on KDE, GNOME and sway"
+        description: "How to auto click on Wayland. Why X11 clickers fail there, how to set up Bloodclicker on KDE Plasma, GNOME, sway and Hyprland, and the ydotool way."
+        top: article_top(
+            "How to auto click on Wayland"
+            "Most Linux auto clickers were made for X11 and miss many windows on Wayland. Here are two ways that work, and what each desktop asks of you."
+        )
+        rest
+    }
+}

@@ -1,0 +1,25 @@
+namespace pulse
+
+/// How many bytes the browser sets aside for a `Strip`, all zero.
+@export("pulse_size")
+pub fn pulse_size() -> u32 { std.mem.size_of<Strip>().to_u32() }
+
+@export("pulse_click")
+pub fn pulse_click(mut strip: Strip, now: f64) { strip.click(now) }
+
+@export("pulse_running")
+pub fn pulse_running(strip: Strip, now: f64) -> bool { strip.is_running(now) }
+
+@export("pulse_outline")
+pub fn pulse_outline(strip: Strip, now: f64, width: f64, height: f64, mut points: [f32]) -> u32 {
+    strip.outline(now, width, height, mut points).to_u32()
+}
+
+@export("pulse_words")
+pub fn pulse_words(strip: Strip, now: f64, mut text: [u8]) -> u32 {
+    let words = strip.words(now)
+    let bytes = std.bytes.of_str(words)
+    let length = std.num.min(bytes.len(), text.len())
+    for i in 0..length { text[i] = bytes[i] }
+    length.to_u32()
+}
