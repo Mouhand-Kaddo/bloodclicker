@@ -32,8 +32,11 @@ start() {
 start hyprland hyprland /bloodclicker/dist/bin/bloodclicker /work/driver
 start newest-sway sway /bloodclicker/dist/bin/bloodclicker /work/driver
 wait
+start hyprland-keys hyprland /bloodclicker/dist/bin/bloodclicker /work/driver start_keys
+start newest-sway-keys sway /bloodclicker/dist/bin/bloodclicker /work/driver start_keys
+wait
 failed=0
-for name in hyprland newest-sway; do
+for name in hyprland hyprland-keys newest-sway newest-sway-keys; do
   echo "== $name"
   cat "$work/$name.log"
   [ "$(cat "$work/$name.status")" = 0 ] || failed=1

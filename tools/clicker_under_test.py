@@ -5,17 +5,22 @@ import itertools
 import json
 import os
 import pty
+import re
 import statistics
 import subprocess
 import sys
 import threading
 import time
+from collections.abc import Callable
 from pathlib import Path
 
 KEEPER = "let-go-of-keys"
 RATES = [(10, 3), (100, 3), (500, 2), (1000, 2), (2000, 2), (5000, 2)]
 LEFT, RIGHT, MIDDLE, BACK, FORWARD = 272, 273, 274, 275, 276
 KEY_A, KEY_F6 = 30, 64
+MODIFIERS = {"ctrl": 29, "alt": 56, "shift": 42}
+MODIFIER_SETS = [tuple(m for i, m in enumerate(MODIFIERS) if n >> i & 1) for n in range(8)]
+F_KEYS = [*range(59, 69), 87, 88]
 
 
 class Clicker:
@@ -28,10 +33,11 @@ class Clicker:
     def output(self, *args: str) -> str:
         return subprocess.run([self.program, *args], env=self.environment, check=True, capture_output=True, text=True, timeout=20).stdout
 
-    def run(self, options: str, apart: bool = False) -> subprocess.Popen:
+    def run(self, options: str | list[str], apart: bool = False) -> subprocess.Popen:
         """Starts `bloodclicker run` and returns once it has said what it will do."""
+        words = options.split() if isinstance(options, str) else options
         process = subprocess.Popen(
-            [self.program, "run", "--json", *options.split()],
+            [self.program, "run", "--json", *words],
             env=self.environment,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
@@ -126,6 +132,55 @@ class Checks:
     def finish(self):
         print(f"{self.failures} failed" if self.failures else "All passed")
         sys.exit(1 if self.failures else 0)
+
+
+def every_key() -> dict[int, str]:
+    """All keys and buttons that Bloodclicker has a name for."""
+    rows = (Path(__file__).resolve().parent.parent / "click/keys.blood").read_text(encoding="utf-8")
+    return {int(code): name for code, name in re.findall(r'KeyFacts \{ code: (\d+), vk: \d+, name: "([^"]+)" \}', rows)}
+
+
+def every_chord() -> list[tuple[int, tuple[str, ...]]]:
+    """Every key alone, and once more with modifiers, which take turns. The F keys get all modifiers."""
+    plain = [code for code in every_key() if code not in MODIFIERS.values()]
+    turns = [(code, MODIFIER_SETS[1 + i % 7]) for i, code in enumerate(plain) if code not in F_KEYS]
+    return [(code, ()) for code in every_key()] + turns + [(code, held) for code in F_KEYS for held in MODIFIER_SETS[1:]]
+
+
+def check_every_start_key(
+    checks: Checks,
+    clicker: Clicker,
+    is_clicking: Callable[[], bool],
+    tap: Callable[[int, tuple[str, ...]], None],
+    settle: Callable[[], object],
+    chords: list[tuple[int, tuple[str, ...]]],
+    expected_refusals: Callable[[int, tuple[str, ...]], bool],
+):
+    """Each start key either stops a run or is refused before the first click. There is nothing in between."""
+    names, dead, wrongly_refused, wrongly_taken = every_key(), [], [], []
+    for code, held in chords:
+        chord = "+".join((*held, names[code]))
+        settle()
+        run = clicker.run(["--cps", "50", "--key", "right" if code == LEFT else "left", "--start-key", chord])
+        going = eventually(lambda run=run: is_clicking() or run.poll() is not None, 5) and is_clicking()
+        if going:
+            tap(code, held)
+        said = report(run, 4)
+        if going and said["end"] != "start_key":
+            dead.append((chord, said))
+        if not going and not expected_refusals(code, held):
+            wrongly_refused.append((chord, said, run.stderr.read()))
+        if going and expected_refusals(code, held):
+            wrongly_taken.append(chord)
+    settle()
+    checks.that(f"no start key is accepted and dead, of {len(chords)}", not dead, dead)
+    checks.that("the start keys that should work are not refused", not wrongly_refused, wrongly_refused)
+    checks.that("the others are refused before the first click", not wrongly_taken, wrongly_taken)
+
+
+def cannot_start(code: int, held: tuple[str, ...]) -> bool:
+    """Left and right are for clicking, and Linux switches to a text console with Ctrl+Alt and an F key."""
+    return code in (LEFT, RIGHT) or (code in F_KEYS and {"ctrl", "alt"} <= set(held))
 
 
 def eventually(is_true, seconds: float = 5) -> bool:

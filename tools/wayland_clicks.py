@@ -8,21 +8,27 @@ import subprocess
 import sys
 import tempfile
 import time
+from functools import partial
 from pathlib import Path
 
 from clicker_under_test import (
     BACK,
+    FORWARD,
     KEEPER,
     KEY_A,
     KEY_F6,
     LEFT,
     MIDDLE,
+    MODIFIERS,
     RATES,
     Checks,
     Clicker,
     Terminal,
+    cannot_start,
+    check_every_start_key,
     ending,
     eventually,
+    every_chord,
     print_rate,
     print_rate_header,
     processes_called,
@@ -43,6 +49,7 @@ OTHERS_HELD = {
     "AltGr": 128,
     "Caps Lock, Num Lock and Super": 82,
 }
+UNHEARD_BY_SWAY = (42, 54, 29, 97, 56, 100, 125, 126)
 SHORTCUTS_OF_SWAY = ("bindsym F6", "bindsym --locked F6", "bindsym --to-code F6", "bindcode 72", "bindsym --release F6")
 MODES = ("resize", "odd; (l)ock, it's $HOME", """it's "quoted""")
 
@@ -66,6 +73,8 @@ def pairs(code: int, count: int) -> list[tuple[int, bool]]:
 
 
 class Test:
+    hears_keys = True
+
     def __init__(self, desktop: Desktop, program: str, driver: str):
         self.desktop = desktop
         self.checks = Checks()
@@ -76,24 +85,29 @@ class Test:
         self.person.move(600, 400)
         self.wait_for_a_first_click()
 
+    def come_to_the_front(self):
+        self.person.move(600, 400)
+
     def wait_for_a_first_click(self):
         """The desktop hands clicks to a new window only once it has drawn it."""
 
         def arrives() -> bool:
+            self.come_to_the_front()
             self.person.button(MIDDLE, True)
             self.person.button(MIDDLE, False)
             return eventually(lambda: strokes(self.window.seen)[-2:] == pairs(MIDDLE, 1), 0.3)
 
-        if not eventually(arrives, 10):
-            sys.exit("The window of this test never received a click.")
+        if not eventually(arrives, 30):
+            state = (self.window.is_focused, self.window.is_entered, strokes(self.window.seen)[:4])
+            sys.exit(f"The window of this test never received a click. It has the keyboard, the pointer, and saw: {state}")
         time.sleep(0.3)
         self.window.take()
 
     def clicks(self):
         checks, clicker, window = self.checks, self.clicker, self.window
         said = json.loads(clicker.output("check", "--json"))
-        works = ("clicks", "hears_keys", "moves_pointer", "is_wayland")
-        able = all(said[w] for w in works)
+        works = ("clicks", "moves_pointer", "is_wayland")
+        able = all(said[w] for w in works) and said["hears_keys"] == self.hears_keys
         checks.that("it may click, move and hear keys", able and said["knows_pointer"] == self.sees_pointer, said)
         said = report(clicker.run("--cps 100 --clicks 137"))
         seen = strokes(window.take())
@@ -177,6 +191,26 @@ class Test:
         self.person.key(KEY_F6, True)
         time.sleep(seconds)
         self.person.key(KEY_F6, False)
+
+    def start_keys(self):
+        person, bits = self.person, {"ctrl": CTRL, "alt": 8, "shift": SHIFT}
+
+        def tap(code: int, held: tuple[str, ...]):
+            mask = sum(bits[m] for m in held)
+            for m in held:
+                person.key(MODIFIERS[m], True, mask)
+            press = person.button if code in range(LEFT, FORWARD + 1) else partial(person.key, modifiers=mask)
+            press(code, True)
+            time.sleep(0.06)
+            press(code, False)
+            for m in held:
+                person.key(MODIFIERS[m], False)
+
+        def is_refused(code: int, held: tuple[str, ...]) -> bool:
+            return cannot_start(code, held) or (self.desktop.kind == "sway" and code in UNHEARD_BY_SWAY)
+
+        clicking = lambda: len(self.window.seen) > 5  # noqa: E731
+        check_every_start_key(self.checks, self.clicker, clicking, tap, self.window.take, every_chord(), is_refused)
 
     def company(self):
         """The desktop, its shortcuts and a second Bloodclicker go on as before when one leaves."""

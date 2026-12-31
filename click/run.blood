@@ -56,6 +56,9 @@ pub struct Report {
 }
 
 priv const MILLISECOND: u64 = 1_000_000
+/// A desktop can give one press of the start key to this program and also to a shortcut that runs `bloodclicker toggle`.
+/// A toggle that comes within this time of the key is the same press.
+pub const ECHO_NS: u64 = 500 * MILLISECOND
 priv const LOOK_NS: u64 = 4 * MILLISECOND
 priv const TELL_NS: u64 = 100 * MILLISECOND
 priv const LATEST_NS: u64 = 50 * MILLISECOND
@@ -94,6 +97,8 @@ priv struct Course {
     p: Profile
     by_hold: bool
     watch: Watch
+    /// Until when a toggle is only the echo of the key that started the run.
+    echo_until_ns: u64
     begun_ns: u64
     looked_ns: u64
     told_ns: u64
@@ -177,6 +182,13 @@ priv fn note_push(mut c: Course, at: Spot, now: u64) -> Option<End> {
     if (c.p.stops_when_moved && c.pushed_px > NUDGE_PX) || (has_zones && c.pushed_px >= SHOVE_PX) { .Some(.Moved) } else { .None }
 }
 
+/// Whether the start key, or a toggle in its place, asks for the end of the run.
+priv fn is_called_off(mut c: Course, now: u64) -> bool needs { Hands } {
+    let was_nudged = Hands.was_nudged()
+    if c.by_hold { return c.watch.is_let_go(c.p.start) }
+    c.watch.pressed(c.p.start) || (was_nudged && now >= c.echo_until_ns)
+}
+
 /// Looks for a reason to stop.
 priv fn look(mut c: Course, now: u64, asked: () -> bool, told: (Tally) -> ()) -> Option<End> needs { Hands } {
     c.looked_ns = now
@@ -185,7 +197,7 @@ priv fn look(mut c: Course, now: u64, asked: () -> bool, told: (Tally) -> ()) ->
         told(c.tally(now))
     }
     if asked() { return .Some(.Asked) }
-    if c.by_hold { if c.watch.is_let_go(c.p.start) { return .Some(.StartKey) } } else if c.watch.pressed(c.p.start) || Hands.was_nudged() { return .Some(.StartKey) }
+    if is_called_off(mut c, now) { return .Some(.StartKey) }
     if c.is_out_of_time(now) { return .Some(.Time) }
     if now >= c.screens_ns + SCREENS_NS {
         c.screens_ns = now
@@ -424,7 +436,7 @@ priv fn count_down(mut c: Course, delay_ms: u64, asked: () -> bool, told: (Tally
         if zone_under_pointer(c) is .Some(end) { return .Some(end) }
         if now >= until { return .None }
         if asked() { return .Some(.Asked) }
-        if c.by_hold { if c.watch.is_let_go(c.p.start) { return .Some(.StartKey) } } else if c.watch.pressed(c.p.start) || Hands.was_nudged() { return .Some(.StartKey) }
+        if is_called_off(mut c, now) { return .Some(.StartKey) }
         if now >= c.told_ns + TELL_NS {
             c.told_ns = now
             told(Tally { starts_in_ms: (until - now) / MILLISECOND + 1 })
@@ -454,6 +466,7 @@ pub fn run(profile: Profile, seed: u64, by_hold: bool, asked: () -> bool, told: 
     let rhythm = Rhythm.new(p, seed)
     let shortest = if p.follows_route && p.uses_route_waits { SPIN_BELOW_NS } else { average.to_u64() }
     let _ = Hands.was_nudged()
+    let echo_until_ns = if Hands.is_down(p.start.key) { std.sys.Clock.now() + ECHO_NS } else { 0 }
     let screens = Hands.screens()
     if point_in_trouble(p, screens) is .Some(end) { return Report { end, tally: Tally {} } }
     Hands.get_ready()
@@ -461,7 +474,7 @@ pub fn run(profile: Profile, seed: u64, by_hold: bool, asked: () -> bool, told: 
     let longest = if p.follows_route && p.uses_route_waits { p.route.fold(0u64, { most, step => std.num.max(most, step.wait_ms * MILLISECOND) }) } else { average.to_u64() }
     let is_quick = longest < ROOMY_NS
     let c = Course {
-        by_hold, watch: Watch.begin(p.start), begun_ns: 0, looked_ns: 0, told_ns: 0, clicks: 0, first_ns: 0, last_ns: 0, expected: .None, screens, screens_ns: std.sys.Clock.now()
+        by_hold, watch: Watch.begin(p.start), echo_until_ns, begun_ns: 0, looked_ns: 0, told_ns: 0, clicks: 0, first_ns: 0, last_ns: 0, expected: .None, screens, screens_ns: std.sys.Clock.now()
         is_moving: false, is_quick, push_ns: if is_quick { std.num.max(PUSH_NS, PUSH_CLICKS * longest) } else { PUSH_NS }, pushed_px: 0, push: Spot { x: 0, y: 0 }, pushed_from_ns: 0, check_self_ns: 0, stuck: .None
         spin_ns: if shortest < SPIN_BELOW_NS { SPIN_NS } else { 0 }
         p

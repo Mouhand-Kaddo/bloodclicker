@@ -3,7 +3,7 @@
 #include <stdio.h>
 #include <string.h>
 
-#define APP_ID "bloodclicker"
+#define APP_ID "io.github.mouhand_kaddo.Bloodclicker"
 #define ANSWER_MS 5000
 
 bool portal_register(struct bus *bus) {

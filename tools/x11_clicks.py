@@ -20,12 +20,16 @@ from clicker_under_test import (
     KEEPER,
     KEY_A,
     KEY_F6,
+    MODIFIERS,
     RATES,
     Checks,
     Clicker,
     Terminal,
+    cannot_start,
+    check_every_start_key,
     ending,
     eventually,
+    every_chord,
     print_rate,
     print_rate_header,
     processes_called,
@@ -233,6 +237,28 @@ def check_start_key(checks: Checks, clicker: Clicker, witness: Witness, person: 
         heard = ending(hearing, 10)
         checks.that(f"hears the {name.lower()} as a start key", heard == name, heard)
     witness.take()
+
+
+def check_start_keys(checks: Checks, clicker: Clicker, witness: Witness, person: Person):
+    x_buttons = {272: 1, 274: 2, 273: 3, 275: X_BACK_BUTTON, 276: X_BACK_BUTTON + 1}
+
+    def press(code: int, down: bool):
+        if code in x_buttons:
+            person.input(PRESS if down else RELEASE, x_buttons[code])
+        else:
+            person.input(KEY_PRESS if down else KEY_RELEASE, code + X_KEY_OFFSET)
+
+    def tap(code: int, held: tuple[str, ...]):
+        keys = [*(MODIFIERS[m] for m in held), code]
+        for key in keys:
+            press(key, True)
+        time.sleep(0.06)
+        for key in reversed(keys):
+            press(key, False)
+
+    check_every_start_key(checks, clicker, lambda: len(witness.seen) > 5, tap, witness.take, every_chord(), cannot_start)
+    for lock in (58, 69):
+        tap(lock, ())
 
 
 def check_changes(checks: Checks, clicker: Clicker, witness: Witness, person: Person):
@@ -523,6 +549,7 @@ def main():
         check_clicks(checks, clicker, witness, person)
         check_places(checks, clicker, witness, person)
         check_start_key(checks, clicker, witness, person)
+        check_start_keys(checks, clicker, witness, person)
         check_changes(checks, clicker, witness, person)
         check_stops(checks, clicker, witness, person)
         check_own_window(checks, clicker, witness, person)

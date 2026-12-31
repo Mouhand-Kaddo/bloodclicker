@@ -800,3 +800,22 @@ test "a pointer that rests on the clicker's own window right beside the point do
     let (report, b) = trial_with(p, Bench { own_window: .Some(own), over_self_until: 8_000 * MS, presses: stop }, false) { mut b => if b.at.x == 100 { b.at.x = 101 } }
     assert report.end == .StartKey && b.now < 2_010 * MS && b.pressed_at.all({ at => at.x == 100 })
 }
+
+test "a toggle while the start key is held down starts nothing later" {
+    let held: Vec<Press> = [Press { key: F6, from_ns: 0, to_ns: 1_000 * MS }]
+    let (report, b) = trial(Profile {}, Bench { presses: held, nudged_at: 700 * MS }, true)
+    assert report.end == .StartKey && b.now >= 1_000 * MS && b.nudged_at == std.u64.MAX
+}
+
+test "one press of the start key that also runs toggle counts once" {
+    let press: Vec<Press> = [Press { key: F6, from_ns: 0, to_ns: 80 * MS }]
+    let (begun, _) = trial(Profile { click_limit: 40 }, Bench { presses: press, nudged_at: 100 * MS }, false)
+    assert begun.end == .Clicks
+    let (later, b) = trial(Profile { click_limit: 40 }, Bench { nudged_at: 100 * MS }, false)
+    assert later.end == .StartKey && b.now < 110 * MS
+    provide { std.sys.Threads = std.sys.Threads.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let stop: Vec<Press> = [Press { key: F6, from_ns: 3_000 * MS, to_ns: 3_080 * MS }]
+        let told = told_by([.Start], Bench { presses: stop, nudged_at: 3_004 * MS }, 200 * MS) { _ => false }
+        assert starts(told) == 1 && told[told.len() - 1] is .Ended(r) && r.end == .StartKey
+    }
+}

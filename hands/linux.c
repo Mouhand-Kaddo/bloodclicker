@@ -106,6 +106,7 @@ static struct {
     uint64_t state_ns;
     uint64_t focus_ns;
     bool has_focus;
+    bool start_key_leaves_desktop;
     uint8_t keys[KEY_BYTES];
     uint64_t seen_ns[CODES];
     bool pressed_by_us[CODES];
@@ -727,6 +728,7 @@ static void get_permission(bool anew) {
 }
 
 static enum start_key judge_start_key(void) {
+    if (self.start_key_leaves_desktop) return KEY_IS_UNHEARD;
     if (!self.wayland || hears_a_keyboard()) return KEY_IS_HEARD;
     if (ears_hear_keys()) return ears_can_hear_start_key() ? KEY_IS_HEARD : KEY_IS_UNHEARD;
     return shortcuts_start_key();
@@ -767,7 +769,9 @@ uint32_t bloodclicker_powers(void) {
     if (x11 || wayland_clicks() || self.pointer >= 0 || may_ask) powers |= BLOODCLICKER_MOVES_POINTER;
     if (self.wayland) powers |= BLOODCLICKER_IS_WAYLAND;
     if (needs_permission() && permission_was_refused()) powers |= BLOODCLICKER_WAS_REFUSED;
-    static const uint32_t VERDICTS[] = {[KEY_IS_TAKEN] = BLOODCLICKER_KEY_IS_TAKEN, [KEY_IS_UNHEARD] = BLOODCLICKER_KEY_IS_UNHEARD, [KEY_IS_DENIED] = BLOODCLICKER_KEY_IS_DENIED};
+    static const uint32_t VERDICTS[] = {[KEY_IS_TAKEN] = BLOODCLICKER_KEY_IS_TAKEN, [KEY_IS_UNHEARD] = BLOODCLICKER_KEY_IS_UNHEARD,
+        [KEY_IS_DENIED] = BLOODCLICKER_KEY_IS_DENIED, [KEY_IS_MOVED] = BLOODCLICKER_KEY_IS_MOVED,
+        [KEY_NEEDS_INSTALL] = BLOODCLICKER_KEY_NEEDS_INSTALL};
     powers |= VERDICTS[judge_start_key()];
     pthread_mutex_unlock(&lock);
     return powers;
@@ -870,6 +874,10 @@ int32_t bloodclicker_screens(int32_t *numbers, size_t room) {
 }
 
 void bloodclicker_listen_for(uint32_t code, uint32_t modifiers) {
+    bool is_f_key = (code >= KEY_F1 && code <= KEY_F10) || code == KEY_F11 || code == KEY_F12;
+    pthread_mutex_lock(&lock);
+    self.start_key_leaves_desktop = is_f_key && modifiers & SHORTCUT_CTRL && modifiers & SHORTCUT_ALT;
+    pthread_mutex_unlock(&lock);
     ears_listen_for(code);
     shortcuts_listen_for(code, modifiers);
 }

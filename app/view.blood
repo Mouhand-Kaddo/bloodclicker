@@ -514,7 +514,7 @@ priv fn listening(s: State, f: Frame, mut v: ui.View<Msg>) {
     let p = palette()
     let start = s.profile().start.name()
     let (title, said) = match s.ear {
-        .StartKey => ("Press the new start key", if s.powers.hears_any_key { "Any key or extra mouse button works, also with Ctrl, Alt or Shift. Esc keeps the old one." } else { "Most keys work, also with Ctrl, Alt or Shift. Esc keeps the old one." })
+        .StartKey => ("Press the new start key", if s.powers.hears_any_key { "Any key or extra mouse button works, also with Ctrl, Alt or Shift. Esc keeps the old one." } else { "F1 to F12 work, also with Shift, Ctrl or Alt. Esc keeps the old one." })
         .ClickedKey => ("Press the key to repeat", "Esc keeps the old one.")
         .Points => if s.moving is .Some(ix) { ("Point at the new spot and press $start", "This moves point ${ix + 1}. Esc leaves it where it is.") } else { ("Point at a spot and press $start", "Every press adds a point. ${s.profile().route.len()} so far. Press Esc when you are done.") }
         .Clicks | .Nothing => ("Recording your clicks", "Click through the steps at your own pace. Clicks on this window do not count. ${clicks_text(s.recorded)} so far. Press $start when you are done, or Esc to throw them away.")

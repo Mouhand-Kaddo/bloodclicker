@@ -4,14 +4,18 @@
 #include "patience.h"
 #include "portal.h"
 
+#include <ctype.h>
+#include <errno.h>
 #include <fcntl.h>
 #include <linux/input-event-codes.h>
 #include <pthread.h>
 #include <signal.h>
+#include <spawn.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
+#include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -28,6 +32,9 @@
 #define FEW_KEYS 8
 #define REASSIGN_NS (500 * MILLISECOND)
 #define VERDICT_PATIENCE_NS (1000 * MILLISECOND)
+#define LOOKUP_NS (1000 * MILLISECOND)
+#define LOOKUP_TRIES 3
+#define LOOKUP_BYTES (1 << 20)
 #define MODIFIER_SETS 16
 #define CODES KEY_NAME_CODES
 #define NEWS_BYTES 64
@@ -77,6 +84,8 @@ static struct {
     bool is_closing;
     bool is_deaf;
     bool is_refused;
+    bool is_installed;
+    bool is_shut_out;
     uint64_t lost_ns;
     bool is_locked;
     bool is_in_overview;
@@ -96,6 +105,16 @@ static struct {
     char last_news[NEWS_BYTES];
 } self = {.bus = {.fd = -1, .arrived_fd = -1}, .news = -1};
 
+static struct {
+    pid_t pid;
+    int answers;
+    struct chord chord;
+    uint64_t begun_ns;
+    unsigned late_tries;
+    char *text;
+    size_t size;
+} lookup = {.answers = -1};
+
 static uint64_t now_ns(void) {
     struct timespec t;
     clock_gettime(CLOCK_MONOTONIC, &t);
@@ -109,6 +128,10 @@ static void wait_for_change(uint64_t patience_ns) {
 }
 
 static bool is_same(struct chord a, struct chord b) { return a.code == b.code && a.modifiers == b.modifiers; }
+
+static bool can_be_heard(struct chord chord) {
+    return name_of_key(chord.code).xkb && !(chord.modifiers & SHORTCUT_CTRL && chord.modifiers & SHORTCUT_ALT);
+}
 
 static bool is_recent(uint64_t wanted_ns, uint64_t now) { return wanted_ns && now - wanted_ns < FORGET_NS; }
 
@@ -349,52 +372,130 @@ static bool is_same_shortcut(const char *shortcut, size_t size, struct chord cho
 static const char LIST_SHORTCUTS_OF_GNOME[] =
     "exec 2>/dev/null; keys=org.gnome.settings-daemon.plugins.media-keys; "
     "for schema in org.gnome.desktop.wm.keybindings org.gnome.mutter.keybindings org.gnome.mutter.wayland.keybindings org.gnome.shell.keybindings $keys; do "
-    "timeout 2 gsettings list-recursively $schema; done; "
-    "for path in $(timeout 2 gsettings get $keys custom-keybindings | tr -d \"[],'\"); do "
-    "case $(timeout 2 gsettings get $keys.custom-keybinding:$path command) in *'bloodclicker toggle'*) ;; "
-    "*) timeout 2 gsettings get $keys.custom-keybinding:$path binding ;; esac; done";
+    "gsettings list-recursively $schema; done; "
+    "for path in $(gsettings get $keys custom-keybindings | tr -d \"[],'\"); do "
+    "case $(gsettings get $keys.custom-keybinding:$path command) in *'bloodclicker toggle'*) ;; "
+    "*) gsettings get $keys.custom-keybinding:$path binding ;; esac; done";
 
-static bool is_used_by_gnome(struct chord chord) {
-    FILE *list = popen(LIST_SHORTCUTS_OF_GNOME, "re");
-    char *line = NULL;
-    size_t room = 0;
+static bool is_used_by_gnome(const char *list, struct chord chord) {
     bool is_used = false;
-    while (list && getline(&line, &room, list) > 0)
-        for (const char *at = strchr(line, '\''), *end; at && (end = strchr(at + 1, '\'')); at = strchr(end + 1, '\''))
+    for (const char *line = list; line; line = strchr(line, '\n')) {
+        line += *line == '\n';
+        const char *stop = line + strcspn(line, "\n");
+        for (const char *at = strchr(line, '\''), *end; at && at < stop && (end = strchr(at + 1, '\'')) && end < stop; at = strchr(end + 1, '\''))
             is_used |= is_same_shortcut(at + 1, (size_t)(end - at - 1), chord);
-    free(line);
-    if (list) pclose(list);
+    }
     return is_used;
 }
 
-static void look_up_in_gnome(void) {
-    pthread_mutex_lock(&shortcuts_lock);
-    struct chord wanted = wanted_chord();
-    bool is_known = is_same(wanted, self.looked_up);
-    self.looked_up = wanted;
-    pthread_mutex_unlock(&shortcuts_lock);
-    if (is_known) return;
-    bool is_used = wanted.code && name_of_key(wanted.code).xkb && is_used_by_gnome(wanted);
+static void end_lookup(void) {
+    if (lookup.pid > 0) {
+        kill(-lookup.pid, SIGKILL);
+        while (waitpid(lookup.pid, NULL, 0) < 0 && errno == EINTR) continue;
+    }
+    if (lookup.answers >= 0) close(lookup.answers);
+    free(lookup.text);
+    lookup.pid = 0;
+    lookup.answers = -1;
+    lookup.text = NULL;
+    lookup.size = 0;
+}
+
+static bool begin_lookup(struct chord chord) {
+    char *const command[] = {"sh", "-c", (char *)LIST_SHORTCUTS_OF_GNOME, NULL};
+    int ends[2];
+    if (pipe2(ends, O_CLOEXEC) != 0) return false;
+    fcntl(ends[0], F_SETFL, O_NONBLOCK);
+    posix_spawnattr_t way;
+    posix_spawn_file_actions_t files;
+    sigset_t none, all;
+    sigemptyset(&none);
+    sigfillset(&all);
+    posix_spawnattr_init(&way);
+    posix_spawnattr_setflags(&way, POSIX_SPAWN_SETSIGMASK | POSIX_SPAWN_SETSIGDEF | POSIX_SPAWN_SETPGROUP);
+    posix_spawnattr_setsigmask(&way, &none);
+    posix_spawnattr_setsigdefault(&way, &all);
+    posix_spawnattr_setpgroup(&way, 0);
+    posix_spawn_file_actions_init(&files);
+    posix_spawn_file_actions_addopen(&files, STDIN_FILENO, "/dev/null", O_RDONLY, 0);
+    posix_spawn_file_actions_adddup2(&files, ends[1], STDOUT_FILENO);
+    if (posix_spawn(&lookup.pid, "/bin/sh", &files, &way, command, environ) != 0) lookup.pid = 0;
+    posix_spawn_file_actions_destroy(&files);
+    posix_spawnattr_destroy(&way);
+    close(ends[1]);
+    lookup.answers = ends[0];
+    lookup.chord = chord;
+    lookup.begun_ns = now_ns();
+    lookup.text = calloc(1, LOOKUP_BYTES);
+    if (lookup.pid && lookup.text) return true;
+    end_lookup();
+    return false;
+}
+
+static bool is_lookup_over(void) {
+    while (lookup.size < LOOKUP_BYTES - 1) {
+        ssize_t size = read(lookup.answers, lookup.text + lookup.size, LOOKUP_BYTES - 1 - lookup.size);
+        if (size < 0 && errno == EINTR) continue;
+        if (size <= 0) return size == 0;
+        lookup.size += (size_t)size;
+    }
+    return true;
+}
+
+static void note_use_in_gnome(struct chord chord, bool is_used) {
     if (is_used) {
         portal_close_session(&self.bus, self.session);
         *self.session = 0;
     }
+    lookup.late_tries = 0;
     pthread_mutex_lock(&shortcuts_lock);
+    self.looked_up = chord;
     if (is_used) self.bound = (struct chord){0};
     else if (is_same(self.taken, self.denied)) self.denied = (struct chord){0};
-    self.taken = is_used ? wanted : (struct chord){0};
-    if (is_used) self.denied = wanted;
+    self.taken = is_used ? chord : (struct chord){0};
+    if (is_used) self.denied = chord;
     pthread_cond_broadcast(&changed);
     pthread_mutex_unlock(&shortcuts_lock);
 }
 
+static bool may_bind_after_lookup(void) {
+    pthread_mutex_lock(&shortcuts_lock);
+    struct chord wanted = wanted_chord();
+    bool is_known = is_same(wanted, self.looked_up);
+    pthread_mutex_unlock(&shortcuts_lock);
+    if (lookup.pid && !is_same(wanted, lookup.chord)) {
+        end_lookup();
+        lookup.late_tries = 0;
+    }
+    if (is_known) return true;
+    bool can_look = can_be_heard(wanted) && (lookup.pid || begin_lookup(wanted));
+    if (!can_look) {
+        note_use_in_gnome(wanted, false);
+    } else if (is_lookup_over()) {
+        note_use_in_gnome(wanted, is_used_by_gnome(lookup.text, wanted));
+        end_lookup();
+    } else if (now_ns() - lookup.begun_ns > LOOKUP_NS) {
+        end_lookup();
+        if (++lookup.late_tries == LOOKUP_TRIES) note_use_in_gnome(wanted, false);
+    } else return lookup.late_tries > 0;
+    return true;
+}
+
+static bool names_key(const char *text, const char *key) {
+    size_t length = strlen(key);
+    for (const char *at = text; (at = strcasestr(at, key)); at++)
+        if ((at == text || !isalnum((unsigned char)at[-1])) && !isalnum((unsigned char)at[length])) return true;
+    return false;
+}
+
 static bool can_be_shortcut(const char *description, struct chord chord) {
     const char *modifiers = strchr(description, '<');
-    if (!modifiers) return !chord.modifiers && strcasestr(description, name_of_key(chord.code).xkb);
+    if (!modifiers) return !chord.modifiers && names_key(description, name_of_key(chord.code).xkb);
     return is_same_shortcut(modifiers, strcspn(modifiers, " "), chord);
 }
 
-static void note_shortcuts(struct reader list, struct chord chord) {
+static bool note_shortcuts(struct reader list, struct chord chord) {
+    bool is_ours_there = false;
     char wanted[32], description[128];
     name_action(wanted, sizeof wanted, chord.code, chord.modifiers);
     size_t size = get_u32(&list);
@@ -408,13 +509,15 @@ static void note_shortcuts(struct reader list, struct chord chord) {
         pthread_mutex_lock(&shortcuts_lock);
         self.moved = can_be_shortcut(description, chord) ? (struct chord){0} : chord;
         pthread_mutex_unlock(&shortcuts_lock);
+        is_ours_there = true;
     }
+    return is_ours_there;
 }
 
 static uint32_t bind_in_portal(struct chord chord) {
     char action[32], trigger[64];
     struct packet body = {0};
-    struct reader results;
+    struct reader results = {0};
     struct request request = portal_new_request(&self.bus);
     name_action(action, sizeof action, chord.code, chord.modifiers);
     snprintf(trigger, sizeof trigger, "%s%s%s%s", chord.modifiers & SHORTCUT_CTRL ? "CTRL+" : "", chord.modifiers & SHORTCUT_ALT ? "ALT+" : "",
@@ -435,21 +538,21 @@ static uint32_t bind_in_portal(struct chord chord) {
     uint32_t answer = portal_ask(&self.bus, GLOBAL_SHORTCUTS, "BindShortcuts", "oa(sa{sv})sa{sv}", &body, &request, &results);
     drop_packet(&body);
     struct reader list;
-    if (answer == PORTAL_YES && find_list_option(results, "shortcuts", &list)) note_shortcuts(list, chord);
-    return answer;
+    bool is_given = (answer == PORTAL_YES || answer == PORTAL_FAILED) && find_list_option(results, "shortcuts", &list) && note_shortcuts(list, chord);
+    return is_given ? PORTAL_YES : answer;
 }
 
 static void bind_wanted_in_portal(void) {
-    look_up_in_gnome();
+    if (!may_bind_after_lookup()) return;
     pthread_mutex_lock(&shortcuts_lock);
     struct chord wanted = wanted_chord();
     bool is_settled = !wanted.code || is_same(wanted, self.bound) || is_same(wanted, self.denied);
-    bool can_name = name_of_key(wanted.code).xkb != NULL;
+    bool can_hear = can_be_heard(wanted);
     struct chord before = self.bound;
-    if (!is_settled) self.is_deaf = !can_name;
-    if (!is_settled && !can_name) self.denied = wanted;
+    if (!is_settled) self.is_deaf = !can_hear;
+    if (!is_settled && !can_hear) self.denied = wanted;
     pthread_mutex_unlock(&shortcuts_lock);
-    if (is_settled || !can_name) return;
+    if (is_settled || !can_hear) return;
     uint32_t answer = PORTAL_FAILED;
     if (before.code || !*self.session) {
         portal_close_session(&self.bus, self.session);
@@ -534,6 +637,7 @@ static void hear_new_settings(struct heard *heard) {
         const char *path = get_text(&heard->body);
         size_t size = strlen(path);
         if (!strstr(path, "key") && !(size && path[size - 1] == '/')) return;
+        end_lookup();
         pthread_mutex_lock(&shortcuts_lock);
         self.looked_up = (struct chord){0};
         pthread_mutex_unlock(&shortcuts_lock);
@@ -588,11 +692,13 @@ static enum desktop find_desktop(enum desktop before) {
         return KDE;
     }
     if (before != KDE && bus_has(&self.bus, GNOME_SHELL) && portal_number(&self.bus, GLOBAL_SHORTCUTS, "version") >= 1) {
-        portal_register(&self.bus);
+        self.is_installed = portal_register(&self.bus);
         bus_watch_owner(&self.bus, GNOME_BACKEND);
         bus_watch(&self.bus, "type='signal',interface='" GNOME_SETTINGS "',member='Notify'");
         close_orphan();
-        if (portal_create_session(&self.bus, GLOBAL_SHORTCUTS, self.session, sizeof self.session)) return PORTAL_DESKTOP;
+        bool is_let_in = portal_create_session(&self.bus, GLOBAL_SHORTCUTS, self.session, sizeof self.session);
+        self.is_shut_out = !is_let_in && !self.is_installed && !self.bus.is_deserted;
+        if (is_let_in) return PORTAL_DESKTOP;
     }
     bus_close(&self.bus);
     return NONE;
@@ -656,6 +762,7 @@ static void *keep_listening(void *unused) {
         bus_close(&self.bus);
         forget_bindings();
     }
+    end_lookup();
     if (self.desktop == KDE && self.bus.fd >= 0) bind_wanted_in_kde(true);
     bus_close(&self.bus);
     pthread_mutex_lock(&shortcuts_lock);
@@ -697,16 +804,14 @@ bool shortcuts_are_lost(void) {
 }
 
 static enum start_key judge_start_key(void) {
+    if (!self.is_running && self.is_shut_out) return KEY_NEEDS_INSTALL;
     if (!self.is_running || !self.told.code) return KEY_IS_HEARD;
-    if (self.told.code >= CODES) return KEY_IS_UNHEARD;
-    if (self.desktop == KDE) {
-        if (!name_of_key(self.told.code).qt) return KEY_IS_UNHEARD;
-        return self.keys[self.told.code].taken & 1u << self.told.modifiers ? KEY_IS_TAKEN : KEY_IS_HEARD;
-    }
-    if (!name_of_key(self.told.code).xkb) return KEY_IS_UNHEARD;
+    if (!can_be_heard(self.told)) return KEY_IS_UNHEARD;
+    if (self.desktop == KDE) return self.keys[self.told.code].taken & 1u << self.told.modifiers ? KEY_IS_TAKEN : KEY_IS_HEARD;
     if (is_same(self.told, self.taken)) return KEY_IS_TAKEN;
-    if (is_same(self.told, self.moved)) return KEY_IS_UNHEARD;
-    return is_same(self.told, self.denied) && !self.lost_ns ? KEY_IS_DENIED : KEY_IS_HEARD;
+    if (is_same(self.told, self.moved)) return KEY_IS_MOVED;
+    if (!is_same(self.told, self.denied) || self.lost_ns) return KEY_IS_HEARD;
+    return self.is_installed || self.is_refused ? KEY_IS_DENIED : KEY_NEEDS_INSTALL;
 }
 
 enum start_key shortcuts_start_key(void) {
@@ -746,9 +851,9 @@ bool shortcuts_is_down(uint32_t code) {
 }
 
 static bool is_unanswered(void) {
-    if (!self.is_running || !self.told.code || self.told.code >= CODES) return false;
-    if (self.desktop == KDE) return name_of_key(self.told.code).qt && !self.keys[self.told.code].is_settled;
-    return name_of_key(self.told.code).xkb && !is_same(self.told, self.bound) && !is_same(self.told, self.denied);
+    if (!self.is_running || !can_be_heard(self.told)) return false;
+    if (self.desktop == KDE) return !self.keys[self.told.code].is_settled;
+    return !is_same(self.told, self.bound) && !is_same(self.told, self.denied);
 }
 
 bool shortcuts_are_answered(void) {

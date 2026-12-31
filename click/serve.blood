@@ -65,6 +65,9 @@ priv fn try_to_free(mut stuck: Option<Key>) needs { Hands } {
     if stuck is .Some(key) { if Hands.send([Stroke { key, down: false }]) > 0 { stuck = .None } }
 }
 
+/// Until when a toggle is only the echo of the key that ended the run.
+priv fn echo_end(start: Chord) -> u64 needs { Hands, std.sys.Clock } { if Hands.is_down(start.key) { std.sys.Clock.now() + ECHO_NS } else { 0 } }
+
 priv fn hindrance(stuck: Option<Key>, is_too_soon: bool, is_busy: () -> bool) -> Option<Hindrance> {
     if stuck is .Some(key) { .Some(.Stuck(key)) } else if is_too_soon { .Some(.TooSoon) } else if is_busy() { .Some(.Elsewhere) } else { .None }
 }
@@ -79,6 +82,7 @@ pub fn serve(orders: std.sync.Channel<Order>, stops: std.sync.Channel<bool>, new
     let is_armed = true
     let watch = Watch.begin(p.start)
     let has_just_run = false
+    let echo_until: u64 = 0
     let stuck: Option<Key> = .None
     while true {
         try_to_free(mut stuck)
@@ -97,6 +101,7 @@ pub fn serve(orders: std.sync.Channel<Order>, stops: std.sync.Channel<bool>, new
                     .Start => if hindrance(stuck, has_just_run || !p.trouble().is_empty(), is_busy) is .Some(why) { let _ = news.try_send(.LeftOut(why)) } else {
                         stuck = run_told(Profile { delay_ms: std.num.max(p.delay_ms, BUTTON_DELAY_MS), ..p.clone() }, false, stops, news)
                         has_just_run = true
+                        echo_until = echo_end(p.start)
                     }
                     .HearChord => {
                         let heard = hear_chord({ => try_to_free(mut stuck); is_over(stops) })
@@ -118,8 +123,11 @@ pub fn serve(orders: std.sync.Channel<Order>, stops: std.sync.Channel<bool>, new
                 continue
             }
         }
+        let now = std.sys.Clock.now()
         let by_key = watch.pressed_alone(p.start)
-        if Hands.was_nudged() || by_key {
+        let by_toggle = Hands.was_nudged() && now >= echo_until
+        if by_key { echo_until = now + ECHO_NS }
+        if by_toggle || by_key {
             if !is_armed || !p.trouble().is_empty() {
                 let _ = news.try_send(.LeftOut(.NotReady))
                 continue
@@ -130,6 +138,7 @@ pub fn serve(orders: std.sync.Channel<Order>, stops: std.sync.Channel<bool>, new
             }
             stuck = run_told(p, by_key && p.trigger == .Hold, stops, news)
             has_just_run = true
+            echo_until = echo_end(p.start)
             watch = Watch.begin(p.start)
         }
     }

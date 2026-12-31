@@ -2,7 +2,7 @@
 #include <stdbool.h>
 #include <stdint.h>
 
-enum start_key { KEY_IS_HEARD, KEY_IS_TAKEN, KEY_IS_UNHEARD, KEY_IS_DENIED };
+enum start_key { KEY_IS_HEARD, KEY_IS_TAKEN, KEY_IS_UNHEARD, KEY_IS_DENIED, KEY_IS_MOVED, KEY_NEEDS_INSTALL };
 enum { SHORTCUT_CTRL = 1, SHORTCUT_ALT = 2, SHORTCUT_SHIFT = 4, SHORTCUT_SUPER = 8 };
 
 bool shortcuts_open(void);

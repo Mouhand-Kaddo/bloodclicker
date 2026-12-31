@@ -190,7 +190,7 @@ priv fn keep_window(
             s.powers = hands.System.powers()
         }
         while news.try_recv() is .Ok(told) {
-            if told is .Ended(report) && report.end == .Refused { s.powers = hands.System.powers() }
+            if told is .Started { .. } || told is .Ended(report) && report.end == .Refused { s.powers = hands.System.powers() }
             deliver(mut r, mut s, .Heard(told.clone()))
         }
         for ask in hands.Tray.asked() { deliver(mut r, mut s, .Asked(ask)) }

@@ -44,13 +44,19 @@ for file in /etc/udev/rules.d/70-bloodclicker.rules /etc/modules-load.d/bloodcli
 done
 echo "ok    --remove takes it all back"
 
+entry=/usr/share/applications/io.github.mouhand_kaddo.Bloodclicker.desktop
+icon=/usr/share/icons/hicolor/scalable/apps/io.github.mouhand_kaddo.Bloodclicker.svg
+
 is_left() {
-  [ -e /usr/bin/bloodclicker ] || [ -e /usr/lib/bloodclicker ] || [ -e /etc/udev/rules.d/70-bloodclicker.rules ] ||
+  [ -e "$entry" ] || [ -e "$icon" ] || [ -e /usr/bin/bloodclicker ] || [ -e /usr/lib/bloodclicker ] || [ -e /etc/udev/rules.d/70-bloodclicker.rules ] ||
     [ -e /etc/modules-load.d/bloodclicker.conf ] || [ -e /usr/share/libinput/90-bloodclicker.quirks ] || [ "$(readable)" != 0 ]
 }
 
 try_installed() {
   bloodclicker --version | sed "s|^|ok    $1: |"
+  grep -q "^Icon=$(basename "$icon" .svg)$" "$entry" || fail "$1: the entry for the app menu must name the icon"
+  [ -e "$icon" ] || fail "$1: the icon for the app menu must be there"
+  echo "ok    $1: it is in the app menu with its icon"
   /usr/lib/bloodclicker/linux-access --yes >/dev/null
   [ "$(readable)" -gt 0 ] || fail "$1: its own linux-access must give access"
   echo "ok    $1: its own linux-access gives access"

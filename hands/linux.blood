@@ -40,9 +40,16 @@ priv const HEARS_ANY_KEY: u32 = 64
 priv const KEY_IS_TAKEN: u32 = 128
 priv const KEY_IS_UNHEARD: u32 = 256
 priv const KEY_IS_DENIED: u32 = 512
+priv const KEY_IS_MOVED: u32 = 1024
+priv const KEY_NEEDS_INSTALL: u32 = 2048
 
 priv fn start_key_from(bits: u32) -> StartKey {
-    if bits & KEY_IS_TAKEN != 0 { .Taken } else if bits & KEY_IS_UNHEARD != 0 { .Unheard } else if bits & KEY_IS_DENIED != 0 { .Denied } else { .Heard }
+    if bits & KEY_IS_TAKEN != 0 { return .Taken }
+    if bits & KEY_IS_UNHEARD != 0 { return .Unheard }
+    if bits & KEY_IS_DENIED != 0 { return .Denied }
+    if bits & KEY_IS_MOVED != 0 { return .Moved }
+    if bits & KEY_NEEDS_INSTALL != 0 { return .NeedsInstall }
+    .Heard
 }
 
 priv fn powers_from(bits: u32) -> Powers {

@@ -16,4 +16,5 @@ trap 'rm -rf "$work"' EXIT
 for desktop in "$@"; do
   echo "== $desktop"
   env -u DISPLAY python3 "$root/tools/wayland_clicks.py" "$desktop" "$root/dist/bin/bloodclicker" "$work/driver"
+  env -u DISPLAY python3 "$root/tools/wayland_clicks.py" "$desktop" "$root/dist/bin/bloodclicker" "$work/driver" start_keys
 done

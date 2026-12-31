@@ -1,28 +1,41 @@
 #!/bin/sh
 set -eu
 root=$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd)
-[ $# -gt 0 ] || set -- kde gnome
+[ $# -gt 0 ] || set -- arch:kde arch:gnome
 command -v docker >/dev/null || { echo "test-portals: needs Docker, because each desktop runs in a container of its own" >&2; exit 1; }
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 chmod 755 "$work"
 "$root/tools/build"
 "$root/tools/build-driver" "$work/driver"
-docker build --quiet --tag bloodclicker-portals - <"$root/tools/portals.dockerfile" >/dev/null
-for desktop in "$@"; do
-  (
-    status=0
-    docker run --rm --init --network none --shm-size 512m --volume "$root:/bloodclicker:ro" --volume "$work:/work:ro" bloodclicker-portals \
-      sh -c 'rm -rf /run/systemd/seats && mkdir -p /run/dbus && dbus-daemon --system --fork && exec setpriv --reuid tester --regid tester --init-groups env HOME=/home/tester PYTHONDONTWRITEBYTECODE=1 python3 -u /bloodclicker/tools/portal_clicks.py "$@"' \
-      portals "$desktop" /bloodclicker/dist/bin/bloodclicker /work/driver >"$work/$desktop.log" 2>&1 || status=$?
-    echo "$status" >"$work/$desktop.status"
-  ) &
-done
-wait
+
+cat >"$work/try" <<'TRY'
+#!/bin/sh
+work=$1 root=$2 system=$3 desktop=$4
+shift 4
+log="$work/$system-$desktop${1:+-$1}"
+status=0
+docker run --rm --init --network none --shm-size 512m --volume "$root:/bloodclicker:ro" --volume "$work:/work:ro" "bloodclicker-$system" \
+  sh -c 'rm -rf /run/systemd/seats && mkdir -p /run/dbus && dbus-daemon --system --fork && exec setpriv --reuid tester --regid tester --init-groups env HOME=/home/tester PYTHONDONTWRITEBYTECODE=1 python3 -u /bloodclicker/tools/portal_clicks.py "$@"' \
+  portals "$desktop" /bloodclicker/dist/bin/bloodclicker /work/driver "$@" >"$log.log" 2>&1 || status=$?
+echo "exit $status" >>"$log.log"
+TRY
+
+for job in "$@"; do
+  system=${job%:*} desktop=${job#*:}
+  docker build --quiet --tag "bloodclicker-$system" --target "$system" - <"$root/tools/portals.dockerfile" >/dev/null
+  echo "$system $desktop"
+  case "$job" in
+    ubuntu-24.04:gnome) ;;
+    *:gnome) for held in plain ctrl alt others; do echo "$system $desktop start_keys_$held"; done ;;
+    *) echo "$system $desktop start_keys_plain start_keys_ctrl start_keys_alt start_keys_others" ;;
+  esac
+done >"$work/jobs"
+xargs -P 3 -L 1 sh "$work/try" "$work" "$root" <"$work/jobs"
 failed=0
-for desktop in "$@"; do
-  echo "== $desktop"
-  cat "$work/$desktop.log"
-  [ "$(cat "$work/$desktop.status")" = 0 ] || failed=1
+for log in "$work"/*.log; do
+  echo "== $(basename "$log" .log)"
+  cat "$log"
+  [ "$(tail -n 1 "$log")" = "exit 0" ] || failed=1
 done
 exit "$failed"

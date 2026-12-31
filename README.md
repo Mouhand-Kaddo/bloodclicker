@@ -71,14 +71,27 @@ On other Wayland desktops, run `/usr/lib/bloodclicker/linux-access` once, then s
 yourself, `tools/linux-access` is the same. Read what it says first: it lets **every** app you run read your keyboard and click for
 you. Add `--remove` to take it back, which needs the package `acl`. Removing Bloodclicker takes it back too.
 
-Real clicks were tested on X11, Hyprland 0.57, sway, KDE Plasma 6.8 and GNOME 51. Hyprland, KDE and GNOME
-were tested in cloud sandboxes without a real screen, KDE and GNOME with their own questions and their own answers.
+Clicks and the start key were tested for real, in cloud sandboxes without a screen, on these:
+
+- **GNOME** 48 (Debian 13), 49 (Fedora 43), 50 (Ubuntu 26.04) and 51 (Arch). On 46 (Ubuntu 24.04) with the shortcut below.
+- **KDE Plasma** 6.3 (Debian 13), 6.6 (Ubuntu 26.04) and 6.8 (Arch).
+- **sway** 1.9 (Ubuntu 24.04) and 1.12 (Arch), **Hyprland** 0.57 (Arch), and **X11** (Ubuntu 24.04).
+
+### Which start keys work
+
+On KDE and GNOME, the start key can be F1 to F12, alone or with Shift, Ctrl, Alt, Ctrl+Shift or Alt+Shift. Bloodclicker refuses all
+others there, because the desktop does not always pass them on. X11, sway and Hyprland also take letters, other keys and the
+middle, back and forward buttons. Only sway does not take Ctrl, Alt, Shift or Super alone. Ctrl+Alt with an F key works nowhere:
+Linux switches to a text console with it.
+
+If KDE or GNOME already uses the start key for something else, Bloodclicker says so and does not click. Choose another start key
+then. It does the same when you gave it another key in the settings of GNOME. The shortcuts of GNOME extensions it cannot see, so
+try a new start key once before you rely on it.
 
 ### When the start key is not heard
 
-The start key works on X11, sway 1.9 and newer, Hyprland 0.57, KDE Plasma 6, and GNOME 48 and newer. It does not work on
-**GNOME 46, which Ubuntu 24.04 has**, nor on Hyprland 0.53.3, which Ubuntu 26.04 has. Bloodclicker says so when it starts. Let the
-desktop pass the key on instead. On GNOME:
+**GNOME 46, which Ubuntu 24.04 has,** and Hyprland 0.53.3, which Ubuntu 26.04 has, do not pass the start key on. Bloodclicker says
+so when it starts. Let the desktop start and stop it instead. On GNOME:
 
 1. Open Settings, then Keyboard, then View and Customize Shortcuts, then Custom Shortcuts.
 2. Press Add Shortcut, or the plus sign.
@@ -88,9 +101,7 @@ desktop pass the key on instead. On GNOME:
 Now F6 starts and stops the open Bloodclicker, and stops a run from the terminal. On Hyprland 0.53, add this line to
 `hyprland.conf`: `bind = , F6, exec, bloodclicker toggle`
 
-If KDE or GNOME already uses the start key for something else, Bloodclicker says so and does not click. Choose another start key
-then. It does the same when you gave it another key in the settings of GNOME. The shortcuts of GNOME extensions it cannot see, so
-try a new start key once before you rely on it.
+GNOME 48 and newer pass the start key on to installed programs only, so run `tools/install` first.
 
 ## Good to know
 
@@ -101,7 +112,6 @@ try a new start key once before you rely on it.
 - On sway, KDE and GNOME, other apps do not get the start key while Bloodclicker is open.
 - On KDE and GNOME, Bloodclicker cannot tell whether its own window has the keyboard. A run that presses keys may type into it,
   so click the other window first.
-- On KDE and GNOME, a mouse button cannot be the start key, and a letter means the key that types it on a US keyboard.
 - On KDE and GNOME, the start key does not stop a run while the window in front takes all shortcuts for itself, as virtual machines,
   remote desktops and some games do. Run `bloodclicker toggle` then, or press Ctrl+C in the terminal where the run was started.
 - On GNOME, press the start key alone: it is not heard while you hold Ctrl, Alt, Shift or Super. On KDE it is, unless KDE itself uses
