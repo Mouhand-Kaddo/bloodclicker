@@ -1,0 +1,265 @@
+namespace app
+
+pub const WINDOW_W: f32 = 940.0
+pub const WINDOW_H: f32 = 680.0
+priv const STILL_LOOK_MS: u64 = 60
+priv const BEATING_LOOK_MS: u64 = 40
+/// How long a run waits before the icon says so.
+priv const PAUSE_TOLD_NS: u64 = 1_000_000_000
+priv const SAVE_AFTER_NS: u64 = 600_000_000
+
+priv fn has_desktop() -> bool needs { std.sys.Env } {
+    if std.os.target() is .Windows { return true }
+    std.sys.Env.var_non_empty("WAYLAND_DISPLAY").is_some() || std.sys.Env.var_non_empty("DISPLAY").is_some()
+}
+
+priv const NO_WINDOW: str = "Bloodclicker could not open a window. Update your graphics driver, or use the terminal: bloodclicker run --help"
+
+/// Says something when there is no window to say it in.
+priv fn tell_outside(text: str) needs { hands.Tray, std.sys.Stdio } {
+    std.sys.Stdio.eprintln(text)
+    hands.Tray.alert(text)
+}
+
+/// Opens the window and keeps the clicker going behind it until it is closed.
+pub fn open_window() -> u8 needs { ui.WindowHost, click.Hands, hands.System, hands.Tray, std.sys.Host, std.tasks.Tasks } {
+    if !has_desktop() { std.sys.Stdio.eprintln(NO_WINDOW); return 2 }
+    if !hands.Tray.begin() { return 0 }
+    defer hands.Tray.end()
+    let folder = settings_folder()
+    let claim = claim_settings(folder)
+    let is_open_elsewhere = claim is .Elsewhere
+    defer Claim.release(move claim)
+    if is_open_elsewhere { tell_outside(OPEN_ELSEWHERE); return 1 }
+    let found = load(folder)
+    let state = State.with(found.saved, hands.System.powers(), found.note)
+    state.has_tray = hands.Tray.is_supported()
+    let orders = std.sync.Channel.unbounded<click.Order>()
+    let stops = std.sync.Channel.unbounded<bool>()
+    let news = std.sync.Channel.unbounded<click.News>()
+    let status: u8 = 0
+    scope {
+        let clicking = fork { click.serve(orders, stops, news, { => is_run_claimed(folder) }) }
+        status = keep_window(move state, if found.may_save { folder.clone() } else { "" }, orders, stops, news)
+        stops.close()
+        orders.close()
+        std.tasks.Task.join_ok(move clicking)
+    }
+    std.sync.Channel.release(move orders)
+    std.sync.Channel.release(move stops)
+    std.sync.Channel.release(move news)
+    if status != 0 { tell_outside(NO_WINDOW) }
+    status
+}
+
+priv fn first_family(mut sh: ui.Window, face: u8, families: [str], weight: u8) needs { ui.WindowHost } {
+    for family in families { if sh.font(face, family, weight) { return } }
+}
+
+/// Loads right-to-left faces into the open window, taking the first family that is installed.
+priv fn add_rtl_fonts(mut r: ui.app.Runner<ui.app.Main, Msg>) needs { ui.WindowHost } {
+    let _ = r.with_window(ui.app.MAIN) { mut sh =>
+        first_family(mut sh, ARABIC, ARABIC_FAMILIES, 0)
+        first_family(mut sh, ARABIC_BOLD, ARABIC_FAMILIES, 2)
+        first_family(mut sh, HEBREW, HEBREW_FAMILIES, 0)
+        first_family(mut sh, HEBREW_BOLD, HEBREW_FAMILIES, 2)
+    }
+    r.invalidate(ui.app.MAIN)
+}
+
+priv fn add_fonts(mut r: ui.app.Runner<ui.app.Main, Msg>) needs { ui.WindowHost } {
+    r.font(EAST_ASIAN, EAST_ASIAN_FAMILY, 0)
+    r.font(EAST_ASIAN_BOLD, EAST_ASIAN_FAMILY, 2)
+}
+
+priv fn live_spec() -> ui.app.WindowSpec {
+    ui.app.WindowSpec {
+        kind: .Standard {
+            initial_size: ui.Size { w: WINDOW_W, h: WINDOW_H }
+            min: .Some(ui.Size { w: 780.0, h: 520.0 })
+            close: .Ask
+        }
+    }
+}
+
+priv fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
+    update(mut s, move msg)
+    if s.quit { cmds.quit() }
+}
+
+/// How the list `id` is scrolled, or `was` while the window has not drawn it.
+priv fn scrolled_in(scene: ui.Scene<Msg>, id: ui.Id, was: Scrolled) -> Scrolled {
+    let .Some(range) = scene.scroll_range_of(id) else { return was }
+    Scrolled { at: scene.scroll_of(id), most: range.most, view: range.height }
+}
+
+/// How far to scroll a list of profiles so that the open one is in sight.
+pub fn way_to_open(open: u64, by: Scrolled) -> f32 {
+    let top = open.to_f32() * (ROW_H + ROW_GAP)
+    if top < by.at { top - by.at } else if top + ROW_H > by.at + by.view { top + ROW_H - by.at - by.view } else { 0.0 }
+}
+
+/// Whether `by` was measured with all `count` profiles in the list.
+priv fn shows_all(count: u64, by: Scrolled) -> bool {
+    let tall = count.to_f32() * (ROW_H + ROW_GAP) - ROW_GAP
+    by.view > 0.0 && (by.most - std.num.max(tall - by.view, 0.0)).abs() < 1.0
+}
+
+/// Notes how far the settings and the profiles are scrolled, and brings the open profile into sight when it has to be.
+/// True when something moved, so that the window has to be drawn again.
+priv fn follow_scroll(mut r: ui.app.Runner<ui.app.Main, Msg>, mut s: State) -> bool {
+    let now = r.now_ns()
+    let .Some(slot) = r.take_slot(0) else { return false }
+    let page = ui.Id.root().child("root").child("page")
+    let list = page.child("heart").child("profiles").child("shelf").child("list")
+    let settings = scrolled_in(slot.session.scene, page.child("settings"), s.settings)
+    let names = scrolled_in(slot.session.scene, list, s.names)
+    let has_moved = false
+    if s.seeks_open && shows_all(s.saved.profiles.len(), names) {
+        s.seeks_open = false
+        let way = way_to_open(s.saved.open, names)
+        if way != 0.0 { has_moved = slot.session.scene.eph.scroll_by(list, way, names.most, now) }
+    }
+    r.restore_slot(0, move slot)
+    if !has_moved && settings == s.settings && names == s.names { return false }
+    s.settings = settings
+    s.names = names
+    true
+}
+
+/// Declares the window. In the tray there is none: a hidden window would keep its memory, and some graphics drivers spin for it.
+priv fn declare(s: State, mut sh: ui.app.Shell<ui.app.Main, Msg>) {
+    sh.on_quit(.Asked(.Quit))
+    if s.is_hidden { return }
+    sh.window_with(ui.app.MAIN, "Bloodclicker", live_spec())
+    sh.on_close(.Closing)
+}
+
+priv fn deliver(mut r: ui.app.Runner<ui.app.Main, Msg>, mut s: State, move msg: Msg) needs { ui.WindowHost } {
+    if r.open_count() == 0 { update(mut s, move msg) } else { let _ = r.send(mut s, ui.app.MAIN, move msg, on) }
+}
+
+/// How long to wait at the end for a run to stop, so that its clicks are counted.
+priv const LAST_NEWS_NS: u64 = 1_000_000_000
+
+priv fn keep_window(
+    move state: State,
+    folder: str,
+    orders: std.sync.Channel<click.Order>,
+    stops: std.sync.Channel<bool>,
+    news: std.sync.Channel<click.News>,
+) -> u8 needs { ui.WindowHost, hands.System, hands.Tray, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    let r = ui.app.Runner.open<ui.app.Main, Msg>()
+    defer r.close()
+    r.set_quit_policy(.Explicit)
+    add_fonts(mut r)
+    let s = move state
+    let is_introduced = false
+    let told_warnings = s.warnings
+    let dressed = false
+    let paused_ns: u64 = 0
+    let has_told_pause = false
+    let is_button_known = false
+    let calmer = Calmer {}
+    let named_start: Option<click.Chord> = .None
+    let saved_ns: u64 = 0
+    let status: u8 = 0
+    while r.next(
+        mut s,
+        declare,
+        { _, s, mut v => draw(s, mut v) },
+        on,
+    ) {
+        if r.has_open_error(ui.app.MAIN) {
+            status = 2
+            break
+        }
+        let is_open = r.open_count() > 0
+        if !is_open {
+            dressed = false
+            calmer = Calmer {}
+        } else if !dressed {
+            add_rtl_fonts(mut r)
+            let _ = r.with_window(ui.app.MAIN) { mut sh => s.is_calm = sh.has_cap(ui.CAP_REDUCE_MOTION) }
+            dressed = true
+        }
+        if is_open && follow_scroll(mut r, mut s) { r.invalidate(ui.app.MAIN) }
+        if named_start != .Some(s.profile().start) {
+            named_start = .Some(s.profile().start)
+            hands.System.listen_for(s.profile().start)
+            s.powers = hands.System.powers()
+        }
+        while news.try_recv() is .Ok(told) {
+            if told is .Started { .. } || told is .Ended(report) && report.end == .Refused { s.powers = hands.System.powers() }
+            deliver(mut r, mut s, .Heard(told.clone()))
+        }
+        for ask in hands.Tray.asked() { deliver(mut r, mut s, .Asked(ask)) }
+        if s.quit { break }
+        if s.wants_front && is_open {
+            s.wants_front = false
+            let _ = r.with_window(ui.app.MAIN) { mut sh => sh.set_visible(true) }
+        }
+        let look = hands.TrayLook { shown: s.has_tray && s.saved.stays_in_tray, beating: s.pulse is .Beating(_), key: s.acting().start.name(), tip: tray_tip(s) }
+        s.tray_is_up = hands.Tray.show(look)
+        let news_for_tray = if s.note_is_bad { s.note.clone() } else { "${tray_tip(s)}." }
+        let is_paused = if s.pulse is .Beating(t) { t.pause != .Nothing } else { false }
+        if !is_paused { paused_ns = 0 } else if paused_ns == 0 { paused_ns = std.sys.Clock.now() }
+        let has_waited = is_paused && !has_told_pause && std.sys.Clock.now() >= paused_ns + PAUSE_TOLD_NS
+        let is_known = is_button_known && s.pulse is .Beating(t) && t.pause == .ButtonUp
+        if s.pulse == .Still { is_button_known = false }
+        if s.is_hidden && (has_waited && !is_known || !is_paused && (!is_introduced || s.note_is_bad && s.warnings != told_warnings)) {
+            has_told_pause = is_paused
+            if s.pulse is .Beating(t) && t.pause == .ButtonUp { is_button_known = true }
+            is_introduced = true
+            hands.Tray.say(news_for_tray)
+        }
+        told_warnings = s.warnings
+        if !is_paused { has_told_pause = false }
+        for order in move std.mem.take(mut s.orders) { let _ = orders.try_send(move order) }
+        if s.wants_stop {
+            s.wants_stop = false
+            let _ = stops.try_send(true)
+            hands.System.stop_waiting()
+        }
+        let now = std.sys.Clock.now()
+        if s.is_dirty && now > saved_ns + SAVE_AFTER_NS {
+            saved_ns = now
+            if folder.is_empty() { s.cannot_keep() } else { s.saved_to_disk(save(folder, s.saved).is_empty()) }
+        }
+        let look_ms = if s.pulse is .Beating(_) || s.ear != .Nothing { BEATING_LOOK_MS } else { STILL_LOOK_MS }
+        let has_to_calm = is_open && calmer.wants_frame(now, hands.System.time_spent(), s.pulse == .Still && s.ear == .Nothing)
+        r.set_idle_wait_ms(if has_to_calm { 1 } else { look_ms })
+        if has_to_calm { r.invalidate(ui.app.MAIN) }
+        if s.pulse is .Beating(_) && !s.is_calm { r.invalidate(ui.app.MAIN) }
+    }
+    stops.close()
+    hands.System.stop_waiting()
+    while s.pulse is .Beating(_) && news.recv_timeout(LAST_NEWS_NS) is .Ok(told) { update(mut s, .Heard(told)) }
+    if s.is_dirty && !folder.is_empty() && !save(folder, s.saved).is_empty() { tell_outside("Your last changes could not be saved.") }
+    status
+}
+
+/// Draws `state` with no window on screen and saves it to `path`.
+/// The host stays off the screen only when the command line carries `--headless-daemon`.
+pub fn draw_to_file(move state: State, path: str, w: f32, h: f32) -> bool needs { ui.WindowHost } {
+    let r = ui.app.Runner.open<ui.app.Main, Msg>()
+    defer r.close()
+    r.set_idle_wait_ms(1)
+    add_fonts(mut r)
+    let s = move state
+    let spec = ui.app.WindowSpec { motion: .Instant, ..ui.app.WindowSpec.standard(w, h) }
+    let turns: u64 = 0
+    while turns < 8 && r.next(
+        mut s,
+        { _, mut sh => sh.window_with(ui.app.MAIN, "Bloodclicker", spec) },
+        { _, s, mut v => draw(s, mut v) },
+        { mut s, move msg, mut _cmds => update(mut s, move msg) },
+    ) {
+        if turns == 0 { add_rtl_fonts(mut r) }
+        if follow_scroll(mut r, mut s) { r.invalidate(ui.app.MAIN) }
+        turns += 1
+    }
+    let written = false
+    let _ = r.with_window(ui.app.MAIN) { mut sh => written = sh.screenshot(path) }
+    written
+}

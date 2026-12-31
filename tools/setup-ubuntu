@@ -1,0 +1,22 @@
+#!/bin/sh
+set -eu
+as_root() {
+  if [ "$(id -u)" = 0 ]; then
+    "$@"
+  elif (: </dev/tty) 2>/dev/null; then
+    sudo "$@"
+  else
+    sudo -n "$@" || {
+      echo "setup-ubuntu: could not run this as root: $*. If sudo asks for a password, run this script in a terminal." >&2
+      exit 1
+    }
+  fi
+}
+packages() { as_root env DEBIAN_FRONTEND=noninteractive apt-get "$@"; }
+
+packages update -qq
+packages install -y -qq clang-19 lld-19 unzip curl fonts-dejavu-core \
+  libwayland-dev libxcb1-dev libxcb-xtest0-dev libxkbcommon-dev libfreetype-dev libharfbuzz-dev libfontconfig-dev pkg-config \
+  shellcheck mesa-vulkan-drivers xvfb x11-xserver-utils >/dev/null
+as_root ln -sf /usr/bin/clang-19 /usr/local/bin/clang
+as_root ln -sf /usr/bin/ld.lld-19 /usr/local/bin/ld.lld

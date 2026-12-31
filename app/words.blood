@@ -1,0 +1,151 @@
+namespace app
+
+/// `raw` as it is shown: on one line, without the control and direction characters that could disguise it.
+pub fn plain(raw: str) -> str {
+    let shown = ""
+    for c in raw.chars() { if !is_disguise(c) { shown.push_char(c) } }
+    shown.trim()
+}
+
+priv fn is_disguise(c: u32) -> bool {
+    let is_control = c < 0x20 || (c >= 0x7f && c <= 0x9f)
+    let is_direction = c == 0x61c || c == 0x200e || c == 0x200f || (c >= 0x202a && c <= 0x202e) || (c >= 0x2066 && c <= 0x2069)
+    let is_invisible = c == 0x200b || c == 0x2028 || c == 0x2029 || c == 0x2060 || c == 0xfeff
+    is_control || is_direction || is_invisible
+}
+
+/// A count with a comma between every three digits.
+pub fn count_text(n: u64) -> str {
+    let digits = "$n"
+    let shown = ""
+    for i in 0..digits.len() {
+        if i > 0 && (digits.len() - i) % 3 == 0 { shown.push(",") }
+        shown.push(digits[i..i + 1])
+    }
+    shown
+}
+
+/// A number with at most three decimals and no zeros at the end.
+pub fn number_text(x: f64) -> str {
+    let shown = std.text.fmt_f64_fixed(x, 3)
+    while shown.ends_with("0") { shown = shown[0..shown.len() - 1].clone() }
+    if shown.ends_with(".") { shown[0..shown.len() - 1].clone() } else { shown }
+}
+
+pub fn rate_text(per_second: f64) -> str {
+    if per_second >= 100.0 { count_text(per_second.round().to_u64()) } else { std.text.fmt_f64_fixed(per_second, if per_second >= 10.0 { 1 } else { 2 }) }
+}
+
+/// A speed that was set, without decimals it does not need.
+pub fn idle_rate_text(per_second: f64) -> str { if per_second >= 100.0 { rate_text(per_second) } else { number_text((per_second * 100.0).round() / 100.0) } }
+
+/// A length of time in the largest unit that fits.
+pub fn span_text(ns: f64) -> str {
+    let seconds = ns / 1_000_000_000.0
+    if seconds < 1.0 { "${number_text((ns / 1_000_000.0).round())} ms" } else if seconds < 120.0 { "${short_number(seconds)} s" } else if seconds < 7_200.0 { "${short_number(seconds / 60.0)} min" } else if seconds < 172_800.0 { "${short_number(seconds / 3_600.0)} h" } else { "${short_number(seconds / 86_400.0)} days" }
+}
+
+priv fn two_digits(n: u64) -> str { if n < 10 { "0$n" } else { "$n" } }
+
+/// The time left until something, as a clock shows it.
+pub fn left_text(ns: f64) -> str {
+    let seconds = std.num.max(ns / 1_000_000_000.0, 0.0).ceil().to_u64()
+    let (hours, minutes) = (seconds / 3_600, seconds / 60 % 60)
+    if hours > 0 { "$hours:${two_digits(minutes)}:${two_digits(seconds % 60)}" } else { "$minutes:${two_digits(seconds % 60)}" }
+}
+
+/// The name of a profile as it is shown, also when nothing in it can be seen.
+pub fn shown_name(raw: str) -> str {
+    let name = plain(raw)
+    if name.str_width() == 0 { "Unnamed" } else { name }
+}
+
+priv fn short_number(x: f64) -> str { number_text((x * 10.0).round() / 10.0) }
+
+pub fn points_text(n: u64) -> str { if n == 1 { "1 point" } else { "${count_text(n)} points" } }
+
+pub fn clicks_text(n: u64) -> str { if n == 1 { "1 click" } else { "${count_text(n)} clicks" } }
+
+pub fn end_text(end: click.End) -> str {
+    match end {
+        .Asked | .StartKey => "Stopped."
+        .Clicks => "Done. The click limit was reached."
+        .Time => "Done. The time limit was reached."
+        .Corner => "Stopped, because the pointer went into a corner."
+        .Edge => "Stopped, because the pointer went to an edge."
+        .Moved => "Stopped, because the mouse was moved."
+        .OffScreen { number, at } => "Point $number at ${at.x},${at.y} is not on any screen now. Give it a new position, or connect that screen."
+        .OutOfReach { number, at } => "The pointer could not get to point $number at ${at.x},${at.y}. Another program may be holding it, or no screen is there."
+        .InStopZone { number, at } => "Point $number at ${at.x},${at.y} is in a corner or at an edge that stops the clicker. Give it a new position, or turn that stop off."
+        .Refused => if std.os.target() is .Windows { "Windows blocked the clicks. If the program you click in runs as administrator, run Bloodclicker as administrator too." } else { "The desktop refused the clicks. To see what to do, run: bloodclicker check" }
+    }
+}
+
+/// The name of `key` where there is little room.
+pub fn short_key(key: click.Key) -> str {
+    for b in MOUSE_BUTTONS { if b.0 == key { return b.1.clone() } }
+    if click.facts_of(key).is_some() { key.name() } else { "Unknown" }
+}
+
+/// Whether `p` presses keys and not only mouse buttons.
+pub fn uses_keys(p: click.Profile) -> bool { if p.follows_route { p.route.any({ step => !step.key.is_mouse() }) } else { !p.key.is_mouse() } }
+
+/// What one round of clicking is called, such as "double right clicks" or "presses of F7".
+pub fn noun(p: click.Profile, is_one: bool) -> str {
+    let times = if p.taps == 2 { "double " } else if p.taps == 3 { "triple " } else { "" }
+    if p.follows_route && uses_keys(p) { return "$times${if is_one { "press" } else { "presses" }}" }
+    if p.follows_route || p.key == click.LEFT { return "$times${if is_one { "click" } else { "clicks" }}" }
+    if !p.key.is_mouse() { return "$times${if is_one { "press" } else { "presses" }} of ${plain(p.key.name())}" }
+    "$times${short_key(p.key).lower()} ${if is_one { "click" } else { "clicks" }}"
+}
+
+/// How long something took, in its two largest units.
+pub fn duration_text(ns: u64) -> str {
+    let seconds = ns / 1_000_000_000
+    if seconds < 60 { "$seconds s" } else if seconds < 3_600 { "${seconds / 60} min ${seconds % 60} s" } else { "${count_text(seconds / 3_600)} h ${seconds / 60 % 60} min" }
+}
+
+/// What a run of `p` came to, with what the computer itself says about it when it refused.
+pub fn outcome_text(r: click.Report, p: click.Profile, powers: hands.Powers) -> str {
+    if r.end == .Refused && r.stuck.is_none() && (powers.was_refused || !powers.clicks) { powers.trouble() } else { report_text(r, p) }
+}
+
+/// What to do about a key that the system will not let go.
+pub fn stuck_text(key: click.Key) -> str { "${key.name()} may still be held down. Press it once yourself to free it." }
+
+/// What a run of `p` came to.
+pub fn report_text(r: click.Report, p: click.Profile) -> str {
+    let ending = if r.end == .Moved && !p.stops_when_moved { "Stopped, because the mouse was pushed away from the points. The corner or edge stop does that." } else { end_text(r.end) }
+    if r.tally.clicks == 0 || r.end.is_failure() { return if r.stuck is .Some(key) { "$ending ${stuck_text(key)}" } else { ending } }
+    let done = "$ending ${count_text(r.tally.clicks)} ${noun(p, r.tally.clicks == 1)}"
+    if r.tally.rate() >= 0.5 { "$done at ${rate_text(r.tally.rate())} per second." } else if r.tally.clicks > 1 { "$done in ${duration_text(r.tally.elapsed_ns)}." } else { "$done." }
+}
+
+/// The digits of a whole number written in groups of three, such as `5,000` or `5.000`. Nothing when the marks stand anywhere else.
+pub fn without_groups(text: str) -> Option<str> {
+    let groups = text.replace(".", ",").replace(" ", ",").split(",")
+    for i in 0..groups.len() {
+        let is_whole_group = if i == 0 { groups[i].len() >= 1 && groups[i].len() <= 3 } else { groups[i].len() == 3 }
+        if groups.len() > 1 && !is_whole_group { return .None }
+    }
+    .Some(std.text.join(groups, ""))
+}
+
+/// Reads a number the way people type it, with a comma or a point. A comma before exactly three digits stands between thousands, as in the
+/// numbers this program shows.
+pub fn number_in(text: str) -> Option<f64> {
+    let has_groups = text.contains(",") && !text.contains(".") && !text.trim().starts_with("0")
+    let digits: Option<str> = if has_groups { without_groups(text.trim()) } else { .None }
+    let x = std.num.parse_f64((digits ?? text).trim().replace(",", ".")) ?? -1.0
+    if x >= 0.0 && x.is_finite() && x < 1e15 { .Some(x) } else { .None }
+}
+
+/// Whether `text` has Chinese, Japanese or Korean letters, which need their own font.
+pub fn is_east_asian(text: str) -> bool {
+    for c in text.chars() {
+        let u: u32 = c
+        if (u >= 0x1100 && u <= 0x11ff) || (u >= 0x2e80 && u <= 0xd7af) || (u >= 0xf900 && u <= 0xfaff)
+            || (u >= 0xff00 && u <= 0xffef) || (u >= 0x20000 && u <= 0x3ffff) { return true }
+    }
+    false
+}

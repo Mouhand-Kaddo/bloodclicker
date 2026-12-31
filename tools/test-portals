@@ -1,0 +1,57 @@
+#!/bin/sh
+set -eu
+root=$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd)
+[ $# -gt 0 ] || set -- arch:kde arch:gnome
+command -v docker >/dev/null || { echo "test-portals: needs Docker, because each desktop runs in a container of its own" >&2; exit 1; }
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+chmod 755 "$work"
+"$root/tools/build"
+"$root/tools/build-driver" "$work/driver"
+
+cat >"$work/try" <<'TRY'
+#!/bin/sh
+work=$1 root=$2 system=$3 desktop=$4
+shift 4
+log="$work/$system-$desktop${1:+-$1}.log"
+prepare='rm -rf /run/systemd/seats && mkdir -p /run/dbus && dbus-daemon --system --fork'
+enter='exec setpriv --reuid tester --regid tester --init-groups env HOME=/home/tester PYTHONDONTWRITEBYTECODE=1 python3 -u /bloodclicker/tools/portal_clicks.py "$@"'
+if [ "${1:-}" = kernel ]; then
+  input=$(stat -c %g /dev/input/event0)
+  prepare="$prepare && chmod 666 /dev/uinput && groupadd -o -g $input host-input && usermod -a -G host-input tester"
+  docker run --rm --init --network none --shm-size 512m --volume "$root:/bloodclicker:ro" --volume "$work:/work:ro" \
+    --device /dev/uinput --volume /dev/input:/dev/host-input:ro --device-cgroup-rule 'c 13:* r' --env BLOODCLICKER_THROWAWAY_MACHINE=yes "bloodclicker-$system" \
+    sh -c "$prepare && $enter" portals "$desktop" /bloodclicker/dist/bin/bloodclicker /work/driver "$@" >"$log" 2>&1
+else
+  docker run --rm --init --network none --shm-size 512m --volume "$root:/bloodclicker:ro" --volume "$work:/work:ro" "bloodclicker-$system" \
+    sh -c "$prepare && $enter" portals "$desktop" /bloodclicker/dist/bin/bloodclicker /work/driver "$@" >"$log" 2>&1
+fi
+echo "exit $?" >>"$log"
+TRY
+
+for job in "$@"; do
+  system=${job%:*} desktop=${job#*:}
+  docker build --quiet --tag "bloodclicker-$system" --target "$system" - <"$root/tools/portals.dockerfile" >/dev/null
+  echo "$system $desktop"
+  case "$job" in
+    ubuntu-24.04:gnome) ;;
+    *:gnome) for held in plain ctrl alt others; do echo "$system $desktop start_keys_$held"; done ;;
+    *) echo "$system $desktop start_keys_plain start_keys_ctrl start_keys_alt start_keys_others" ;;
+  esac
+done >"$work/jobs"
+xargs -P 3 -L 1 sh "$work/try" "$work" "$root" <"$work/jobs"
+if [ "${BLOODCLICKER_THROWAWAY_MACHINE:-}" = yes ]; then
+  sudo -n modprobe uinput
+  for job in "$@"; do
+    [ "$job" = ubuntu-24.04:gnome ] || sh "$work/try" "$work" "$root" "${job%:*}" "${job#*:}" kernel
+  done
+else
+  echo "test-portals: left out the clicks through /dev/uinput, which reach the whole computer. tools/test-boat has them." >&2
+fi
+failed=0
+for log in "$work"/*.log; do
+  echo "== $(basename "$log" .log)"
+  cat "$log"
+  [ "$(tail -n 1 "$log")" = "exit 0" ] || failed=1
+done
+exit "$failed"

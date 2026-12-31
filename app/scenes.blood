@@ -1,0 +1,152 @@
+namespace app
+
+/// The states `--headless-render` can draw.
+pub const SCENES: [str; 28] = ["still", "beating", "slow", "countdown", "waiting", "held", "waits", "route", "ended", "refused", "sure", "listening", "wrong", "wrong-run", "bad-wait", "long-key", "slow-end", "fastest", "moving", "replacing", "focus", "typing", "many", "key", "no-points", "wayland", "taken", "hostile"]
+
+priv fn hostile_name() -> str {
+    let name = "<script>alert(1)</script>\u{1FA78}\u{202e}صورة-النظام"
+    while name.len() < 300 { name.push("Wm_verylongname") }
+    name
+}
+
+priv fn everything() -> hands.Powers { State {}.powers }
+
+priv fn sample_route() -> Vec<click.Step> {
+    [click.Step { x: 412, y: 300, wait_ms: 250 }, click.Step { x: -1180, y: 744, key: click.RIGHT, wait_ms: 1200 }, click.Step { x: 960, y: 540, wait_ms: 80 }]
+}
+
+/// The sample state called `name`.
+pub fn scene(name: str) -> Option<State> {
+    let mine = click.Profile { name: "Default", spread_percent: 15, feel: .Human }
+    let others: Vec<click.Profile> = [mine, click.Profile { name: "Cookie farm", amount: 250.0 }, click.Profile { name: "Every five minutes", amount: 5.0, unit: .EveryMinute }]
+    let still = State.with(Saved { profiles: others, lifetime_clicks: 1284093 }, everything(), "")
+    still.has_tray = true
+    match name {
+        "still" => .Some(move still)
+        "beating" => {
+            update(mut still, .OpenProfile(1))
+            still.running = still.profile()
+            .Some(State { pulse: .Beating(click.Tally { clicks: 4210, elapsed_ns: 16_840_000_000, last_ns: 16_836_000_000 }), ..still })
+        }
+        "slow" => {
+            update(mut still, .OpenProfile(2))
+            still.running = still.profile()
+            .Some(State { pulse: .Beating(click.Tally { clicks: 3, elapsed_ns: 700_000_000_000, last_ns: 600_000_000_000 }), ..still })
+        }
+        "countdown" => .Some(State { pulse: .Beating(click.Tally { starts_in_ms: 1200 }), ..still })
+        "waiting" => .Some(State { pulse: .Beating(click.Tally { pause: .PointerElsewhere }), ..still })
+        "held" => {
+            update(mut still, .PickTrigger(.Hold))
+            still.running = still.profile()
+            .Some(State { pulse: .Beating(click.Tally { clicks: 64, elapsed_ns: 3_200_000_000, last_ns: 3_150_000_000 }), runs_by_hold: true, ..still })
+        }
+        "waits" => {
+            update(mut still, .SetAsWait(true))
+            update(mut still, .PickTrigger(.Hold))
+            update(mut still, .ToggleTray)
+            .Some(move still)
+        }
+        "route" => {
+            update(mut still, .FollowRoute(true))
+            update(mut still, .Heard(.Recorded(sample_route())))
+            .Some(move still)
+        }
+        "refused" => {
+            update(mut still, .Heard(.Ended(click.Report { end: .Refused, tally: click.Tally {} })))
+            .Some(move still)
+        }
+        "sure" => {
+            update(mut still, .FollowRoute(true))
+            update(mut still, .Heard(.Recorded(sample_route())))
+            update(mut still, .AskToRemove)
+            .Some(move still)
+        }
+        "ended" => {
+            update(mut still, .Heard(.Ended(click.Report { end: .Corner, tally: click.Tally { clicks: 1234, elapsed_ns: 61_700_000_000, last_ns: 61_650_000_000 } })))
+            .Some(move still)
+        }
+        "listening" => .Some(State { ear: .Clicks, recorded: 7, ..still })
+        "wrong" => {
+            update(mut still, .Typed { entry: .Amount, text: "fast <b>please</b>" })
+            .Some(move still)
+        }
+        "wrong-run" => {
+            update(mut still, .Heard(.Started { by_hold: false }))
+            update(mut still, .Heard(.Running(click.Tally { clicks: 4210, elapsed_ns: 210_500_000_000, last_ns: 210_450_000_000 })))
+            update(mut still, .PickTaps(2))
+            update(mut still, .Typed { entry: .Amount, text: "" })
+            .Some(move still)
+        }
+        "bad-wait" => {
+            update(mut still, .Heard(.Recorded(sample_route())))
+            update(mut still, .FollowRoute(true))
+            update(mut still, .PickKey(click.RIGHT))
+            update(mut still, .Heard(.Picked(click.Spot { x: 20, y: 30 })))
+            update(mut still, .WaitTyped { step: 1, text: "soon <b>" })
+            .Some(move still)
+        }
+        "long-key" => {
+            still.saved.profiles[0].start = click.Chord { key: click.F6, mods: click.Mods { ctrl: true, alt: true, shift: true } }
+            update(mut still, .FollowRoute(true))
+            update(mut still, .Heard(.Recorded(sample_route())))
+            .Some(move still)
+        }
+        "slow-end" => {
+            update(mut still, .OpenProfile(2))
+            update(mut still, .Heard(.Started { by_hold: false }))
+            update(mut still, .Heard(.Ended(click.Report { end: .Moved, tally: click.Tally { clicks: 3, elapsed_ns: 700_000_000_000, last_ns: 600_000_000_000 } })))
+            .Some(move still)
+        }
+        "fastest" => {
+            update(mut still, .Typed { entry: .Amount, text: "99999999" })
+            .Some(move still)
+        }
+        "moving" => {
+            update(mut still, .FollowRoute(true))
+            update(mut still, .Heard(.Recorded(sample_route())))
+            update(mut still, .PickAgain(1))
+            .Some(move still)
+        }
+        "replacing" => {
+            update(mut still, .FollowRoute(true))
+            update(mut still, .Heard(.Recorded(sample_route())))
+            update(mut still, .Record)
+            .Some(State { recorded: 7, ..still })
+        }
+        "focus" => {
+            update(mut still, .PickKey(click.key_named("space") ?? click.ESCAPE))
+            .Some(State { pulse: .Beating(click.Tally { pause: .FocusElsewhere }), running: still.profile(), ..still })
+        }
+        "typing" => {
+            still.powers = hands.Powers { clicks: true, hears_keys: true, knows_pointer: false, moves_pointer: false, is_wayland: true, hears_any_key: false }
+            update(mut still, .HearStartKey)
+            .Some(move still)
+        }
+        "many" => {
+            for _ in 0..6 { update(mut still, .AddProfile) }
+            .Some(move still)
+        }
+        "key" => {
+            update(mut still, .Heard(.HeardKey(.Some(click.Key { code: 65 }))))
+            update(mut still, .PickTaps(2))
+            .Some(move still)
+        }
+        "no-points" => {
+            update(mut still, .FollowRoute(true))
+            .Some(move still)
+        }
+        "wayland" => {
+            update(mut still, .FollowRoute(true))
+            .Some(State { powers: hands.Powers { clicks: true, hears_keys: false, knows_pointer: false, moves_pointer: true, is_wayland: true }, ..still })
+        }
+        "taken" => .Some(State { powers: hands.Powers { clicks: false, hears_keys: true, knows_pointer: false, moves_pointer: true, is_wayland: true, start_key: .Taken, was_refused: true, hears_any_key: false }, ..still })
+        "hostile" => {
+            let bad = [click.Profile { name: if i == 0 { hostile_name() } else { ["\u{202e}\u{200f}\u{0007}", "ذاكرة فلاش عربية", "闪存盘 高速版", "WWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWW"][i % 4].clone() }, amount: 0.000001, unit: .PerDay } for i in 0..12]
+            let route: Vec<click.Step> = [click.Step { x: std.i32.MIN, y: std.i32.MAX, key: click.Key { code: 65535 }, wait_ms: std.u64.MAX } for _ in 0..200]
+            bad[0].route = route
+            bad[0].follows_route = true
+            .Some(State.with(Saved { profiles: bad, lifetime_clicks: std.u64.MAX / 2 }, everything(), hostile_name()))
+        }
+        _ => .None
+    }
+}

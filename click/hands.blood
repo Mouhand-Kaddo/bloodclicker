@@ -1,0 +1,111 @@
+namespace click
+
+@derive(Copy, Eq, Show)
+pub struct Spot { pub x: i32, pub y: i32 }
+
+/// One screen, or all that is known of them. `right` and `bottom` are just outside it.
+@derive(Copy, Eq, Show)
+pub struct Area { pub left: i32, pub top: i32, pub right: i32, pub bottom: i32 }
+
+pub fn Area.contains(a: Area, at: Spot) -> bool { at.x >= a.left && at.x < a.right && at.y >= a.top && at.y < a.bottom }
+
+/// Whether `at` is on one of the screens.
+pub fn is_on_screen(screens: [Area], at: Spot) -> bool { screens.any({ a => a.contains(at) }) }
+
+@derive(Copy, Eq, Show)
+pub struct Stroke { pub key: Key, pub down: bool }
+
+/// The mouse and keyboard of the computer.
+pub shareable service Hands {
+    /// Asks the user to let this program click, where the desktop wants that, and waits for the answer. Returns at once everywhere else.
+    fn get_ready() {}
+    /// Sends the strokes in order, together, and says how many the system took before it refused.
+    fn send(strokes: [Stroke]) -> u64;
+    fn move_to(spot: Spot) -> bool;
+    /// `.None` where the system keeps the pointer to itself, as Wayland does.
+    fn pointer() -> Option<Spot>;
+    fn is_down(key: Key) -> bool;
+    /// Whether a key is down that may be `key` although the system calls it something else.
+    fn is_down_by_other_name(_key: Key) -> bool { false }
+    /// Every screen. Empty where the system does not tell.
+    fn screens() -> Vec<Area>;
+    /// Whether the pointer is over a window of this program.
+    fn is_over_self() -> bool;
+    /// Whether a window of this program is at `spot`, wherever the pointer is. `.None` where the system does not tell.
+    fn covers(_spot: Spot) -> Option<bool> { .None }
+    /// Whether keys go to a window of this program.
+    fn has_focus() -> bool { false }
+    /// Whether `bloodclicker toggle` was run since the last time this was asked.
+    fn was_nudged() -> bool;
+}
+
+/// Whether the modifiers of `c` are held. Others may be held too, by the user or by the clicker itself.
+priv fn mods_held(c: Chord) -> bool needs { Hands } {
+    let held = held_mods()
+    (held.ctrl || !c.mods.ctrl) && (held.alt || !c.mods.alt) && (held.shift || !c.mods.shift)
+}
+
+priv fn held_mods() -> Mods needs { Hands } {
+    Mods { ctrl: any_down(CTRL_KEYS), alt: any_down(ALT_KEYS), shift: any_down(SHIFT_KEYS) }
+}
+
+priv fn any_down(keys: [Key]) -> bool needs { Hands } {
+    for k in keys { if Hands.is_down(k) { return true } }
+    false
+}
+
+/// Notices when the start key goes down.
+///
+/// Windows calls a key of the number pad something else while Shift is held, and never tells that it came up when Shift changed meanwhile.
+/// So both names are watched on their own, and a change of Shift counts while such a key is down. This is only for stopping.
+@derive(Copy)
+pub struct Watch { priv was_down: bool, priv was_renamed: bool, priv had_shift: bool }
+
+/// A watch that waits for the key to be let go first when it is already held.
+pub fn Watch.begin(c: Chord) -> Watch needs { Hands } {
+    Watch { was_down: Hands.is_down(c.key), was_renamed: Hands.is_down_by_other_name(c.key), had_shift: is_renamed_by_shift(c.key) && any_down(SHIFT_KEYS) }
+}
+
+priv fn is_renamed_by_shift(key: Key) -> bool { std.os.windows() && key.is_on_number_pad() }
+
+/// Whether Shift changed since the last look, for a key that Shift renames.
+priv fn Watch.saw_shift(mut w: Watch, key: Key) -> bool needs { Hands } {
+    if !is_renamed_by_shift(key) { return false }
+    let has_shift = any_down(SHIFT_KEYS)
+    let changed = has_shift != w.had_shift
+    w.had_shift = has_shift
+    changed
+}
+
+/// Whether the chord was pressed since the last look, whatever else is held. When in doubt it was, because this is for stopping.
+pub fn Watch.pressed(mut w: Watch, c: Chord) -> bool needs { Hands } {
+    let was_held = w.was_down
+    let is_fresh = w.went_down(Hands.is_down(c.key))
+    let is_in_doubt = w.saw_shift(c.key) && was_held && w.was_down
+    let renamed = Hands.is_down_by_other_name(c.key)
+    let is_fresh_renamed = renamed && !w.was_renamed
+    w.was_renamed = renamed
+    is_in_doubt || ((is_fresh || is_fresh_renamed) && mods_held(c))
+}
+
+/// Whether the key that was held when the watch began is held no more. When in doubt it is not.
+pub fn Watch.is_let_go(mut w: Watch, c: Chord) -> bool needs { Hands } {
+    let is_in_doubt = w.saw_shift(c.key) || Hands.is_down_by_other_name(c.key) != w.was_renamed
+    is_in_doubt || !Hands.is_down(c.key)
+}
+
+/// `pressed`, but not as part of another shortcut: with F4, Alt + F4 does not count. Shift may be held, as it often is in games.
+pub fn Watch.pressed_alone(mut w: Watch, c: Chord) -> bool needs { Hands } {
+    w.went_down(Hands.is_down(c.key)) && mods_held(c) && (c.mods.ctrl || !any_other_down(CTRL_KEYS, c.key)) && (c.mods.alt || !any_other_down(ALT_KEYS, c.key))
+}
+
+priv fn Watch.went_down(mut w: Watch, down: bool) -> bool {
+    let fresh = down && !w.was_down
+    w.was_down = down
+    fresh
+}
+
+priv fn any_other_down(keys: [Key], but: Key) -> bool needs { Hands } {
+    for k in keys { if k != but && Hands.is_down(k) { return true } }
+    false
+}

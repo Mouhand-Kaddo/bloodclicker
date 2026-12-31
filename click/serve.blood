@@ -1,0 +1,149 @@
+namespace click
+
+/// What the window asks of the clicker.
+@derive(Eq, Show)
+pub enum Order {
+    /// The settings the start key should use from now on.
+    Use(Profile)
+    /// Whether the start key may start a run. The window turns it off while a setting is wrong.
+    Arm(bool)
+    Start
+    HearChord
+    HearKey
+    PickPoints
+    Record
+}
+
+/// Why a start was left out.
+@derive(Copy, Eq, Show)
+pub enum Hindrance {
+    /// A run had only just ended.
+    TooSoon
+    /// This key of the last run is still down.
+    Stuck(Key)
+    /// Another Bloodclicker is clicking, from a terminal.
+    Elsewhere
+    /// Something in the profile keeps it from starting.
+    NotReady
+}
+
+/// What the clicker tells the window.
+@derive(Eq, Show)
+pub enum News {
+    /// `by_hold` says that it runs only while the start key is held.
+    Started { by_hold: bool }
+    /// A start was asked for and nothing was started.
+    LeftOut(Hindrance)
+    Running(Tally)
+    Ended(Report)
+    HeardChord(Option<Chord>)
+    HeardKey(Option<Key>)
+    Picked(Spot)
+    PickingDone
+    Recording(u64)
+    Recorded(Vec<Step>)
+}
+
+priv const IDLE_NS: u64 = 5_000_000
+priv const BUTTON_DELAY_MS: u64 = 1_500
+
+priv fn is_over(stops: std.sync.Channel<bool>) -> bool { stops.try_recv() is .Ok(_) || stops.is_closed() }
+
+priv fn drain(stops: std.sync.Channel<bool>) { while stops.try_recv() is .Ok(_) {} }
+
+priv fn run_told(p: Profile, by_hold: bool, stops: std.sync.Channel<bool>, news: std.sync.Channel<News>) -> Report needs { Hands, std.sys.Clock } {
+    drain(stops)
+    let _ = news.try_send(.Started { by_hold })
+    let report = run(p, std.sys.Clock.now(), by_hold, { => is_over(stops) }, { t => let _ = news.try_send(.Running(t)) })
+    let _ = news.try_send(.Ended(report.clone()))
+    report
+}
+
+/// Lets go of a key that the last run could not let go.
+priv fn try_to_free(mut stuck: Option<Key>) needs { Hands } {
+    if stuck is .Some(key) { if Hands.send([Stroke { key, down: false }]) > 0 { stuck = .None } }
+}
+
+/// Until when a toggle is only the echo of the press that ended the run, or else of the one before it.
+priv fn echo_end(ended: Report, start: Chord, before: u64) -> u64 needs { Hands, std.sys.Clock } {
+    if ended.end == .StartKey || Hands.is_down(start.key) { std.sys.Clock.now() + ECHO_NS } else { before }
+}
+
+priv fn hindrance(stuck: Option<Key>, is_too_soon: bool, is_busy: () -> bool) -> Option<Hindrance> {
+    if stuck is .Some(key) { .Some(.Stuck(key)) } else if is_too_soon { .Some(.TooSoon) } else if is_busy() { .Some(.Elsewhere) } else { .None }
+}
+
+/// Listens for the start key and carries out orders until `orders` closes. One bool on `stops` ends whatever is going on.
+/// A key that was asked for is told once it is up again, or it would also press the button in the window that asked for it.
+/// A `Start` that was already waiting when a run ended is left out, so pressing the button twice gives one run.
+/// While a key is stuck it is let go again and again, and nothing starts. Nothing starts either while `is_busy` says that another
+/// Bloodclicker is clicking: the start key that stops that one must not start this one.
+pub fn serve(orders: std.sync.Channel<Order>, stops: std.sync.Channel<bool>, news: std.sync.Channel<News>, is_busy: () -> bool) needs { Hands, std.sys.Clock } {
+    let p = Profile {}
+    let is_armed = true
+    let watch = Watch.begin(p.start)
+    let has_just_run = false
+    let echo_until: u64 = 0
+    let stuck: Option<Key> = .None
+    while true {
+        try_to_free(mut stuck)
+        match move orders.recv_timeout(IDLE_NS) {
+            .Err(.Closed) => {
+                let until = std.sys.Clock.now() + RELEASE_PATIENCE_NS
+                if stuck is .Some(key) { let _ = keep_letting_go(key, { => std.sys.Clock.now() >= until }) }
+                return
+            }
+            .Err(_) => has_just_run = false
+            .Ok(order) => {
+                drain(stops)
+                match order {
+                    .Use(next) => p = next.clone()
+                    .Arm(on) => is_armed = on
+                    .Start => if hindrance(stuck, has_just_run || !p.trouble().is_empty(), is_busy) is .Some(why) { let _ = news.try_send(.LeftOut(why)) } else {
+                        let ended = run_told(Profile { delay_ms: std.num.max(p.delay_ms, BUTTON_DELAY_MS), ..p.clone() }, false, stops, news)
+                        stuck = ended.stuck
+                        has_just_run = true
+                        echo_until = echo_end(ended, p.start, echo_until)
+                    }
+                    .HearChord => {
+                        let heard = hear_chord({ => try_to_free(mut stuck); is_over(stops) })
+                        if heard is .Some(c) { wait_until_up(c.key, { => is_over(stops) }) }
+                        let _ = news.try_send(.HeardChord(heard))
+                    }
+                    .HearKey => {
+                        let heard = hear_chord({ => try_to_free(mut stuck); is_over(stops) })
+                        if heard is .Some(c) { wait_until_up(c.key, { => is_over(stops) }) }
+                        let _ = news.try_send(.HeardKey(if heard is .Some(c) { .Some(c.key) } else { .None }))
+                    }
+                    .PickPoints => {
+                        pick_points(p.start, { => try_to_free(mut stuck); is_over(stops) }, { at => let _ = news.try_send(.Picked(at)) })
+                        let _ = news.try_send(.PickingDone)
+                    }
+                    .Record => { let _ = news.try_send(.Recorded(record(p.start, { => try_to_free(mut stuck); is_over(stops) }, { n => let _ = news.try_send(.Recording(n)) }))) }
+                }
+                watch = Watch.begin(p.start)
+                continue
+            }
+        }
+        let now = std.sys.Clock.now()
+        let by_key = watch.pressed_alone(p.start)
+        let was_nudged = Hands.was_nudged()
+        let by_toggle = was_nudged && now >= echo_until
+        if by_key || was_nudged { echo_until = now + ECHO_NS }
+        if by_toggle || by_key {
+            if !is_armed || !p.trouble().is_empty() {
+                let _ = news.try_send(.LeftOut(.NotReady))
+                continue
+            }
+            if hindrance(stuck, false, is_busy) is .Some(why) {
+                if why is .Stuck(_) { let _ = news.try_send(.LeftOut(why)) }
+                continue
+            }
+            let ended = run_told(p, by_key && p.trigger == .Hold, stops, news)
+            stuck = ended.stuck
+            has_just_run = true
+            echo_until = echo_end(ended, p.start, echo_until)
+            watch = Watch.begin(p.start)
+        }
+    }
+}

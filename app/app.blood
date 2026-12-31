@@ -1,0 +1,47 @@
+namespace app
+
+pub const VERSION: str = "0.1.0"
+
+priv fn size_in(text: str) -> (f32, f32) {
+    let parts = text.split("x")
+    if parts.len() != 2 { return (WINDOW_W, WINDOW_H) }
+    let w = std.num.parse_u64(parts[0]) ?? 0
+    let h = std.num.parse_u64(parts[1]) ?? 0
+    if w < 200 || h < 200 || w > 4000 || h > 4000 { (WINDOW_W, WINDOW_H) } else { (w.to_f32(), h.to_f32()) }
+}
+
+/// The picture is drawn by a second copy of this program, because the window host decides from its
+/// own command line whether to stay off the screen.
+priv fn render(args: [str]) -> u8 needs { std.sys.Process, std.sys.Stdio } {
+    if args.len() < 3 { std.sys.Stdio.eprintln("--headless-render needs a state and a file to save to."); return 2 }
+    let cmd = std.sys.command(std.sys.Process.self_path() ?? "")
+    cmd.args = ["--draw-scene", args[1].clone(), args[2].clone(), if args.len() > 3 { args[3].clone() } else { "" }, "--headless-daemon"]
+    let ran: Option<std.sys.Output> = try std.sys.Process.run(cmd)
+    if ran.is_some() { return 0 }
+    std.sys.Stdio.eprintln("The picture could not be drawn. The states are: ${std.text.join([s.clone() for s in SCENES], ", ")}.")
+    1
+}
+
+priv fn draw_scene(args: [str]) -> u8 needs { ui.WindowHost } {
+    if args.len() < 4 { return 2 }
+    let (w, h) = size_in(args[3])
+    if move scene(args[1]) is .Some(state) && draw_to_file(move state, args[2], w, h) { 0 } else { 1 }
+}
+
+priv fn run_here(args: [str]) -> u8 needs { std.sys.Host, std.tasks.Tasks, ui.WindowHost, click.Hands, hands.System, hands.Tray } {
+    if args.len() > 0 && args[0] == "--headless-render" { return render(args) }
+    if args.len() > 0 && args[0] == "--draw-scene" { return draw_scene(args) }
+    if run_command(args) is .Some(status) { return status }
+    open_window()
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.os.Libc, std.sys.Threads = std.sys.Threads.Live, std.tasks.Tasks = std.tasks.PoolTasks, ui.WindowHost } {
+        let args = std.os.args()
+        if std.os.target() is .Windows {
+            provide { hands.Win32, hands.Windows, hands.WindowsSystem, hands.Libtray, hands.WindowsTray } { run_here(args) }
+        } else {
+            provide { hands.Libclick, hands.Linux, hands.LinuxSystem, hands.NoTray } { run_here(args) }
+        }
+    }
+}

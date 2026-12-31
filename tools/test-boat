@@ -1,0 +1,35 @@
+#!/bin/sh
+set -eu
+root=$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd)
+cd "$root"
+logs=$(mktemp -d)
+trap 'rm -rf "$logs"' EXIT
+prepare='chmod +x tools/* .githooks/* && git init -q && git add -A && tools/setup-ubuntu && tools/setup'
+real_input='sudo -n apt-get install -y -qq acl libinput-tools >/dev/null && tools/build && tools/test-access && tools/linux-access --yes'
+
+start() {
+  name=$1
+  shift
+  (
+    status=0
+    boat run --no-env --push . --timeout 1800 -- bash -lc "export BLOODCLICKER_THROWAWAY_MACHINE=yes; $prepare && $*" >"$logs/$name" 2>&1 || status=$?
+    echo "$status" >"$logs/$name.status"
+  ) &
+}
+
+start check tools/check
+start x11 tools/test-clicks
+start uinput "$real_input && tools/test-uinput"
+start wayland 'sudo -n apt-get install -y -qq sway swaylock >/dev/null && sudo -n chmod 600 /dev/uinput /dev/input/event* && tools/test-wayland sway'
+start portals tools/test-portals
+start older 'tools/test-portals debian-13:kde debian-13:gnome ubuntu-24.04:gnome'
+start newer 'tools/test-portals ubuntu-26.04:kde ubuntu-26.04:gnome fedora-43:gnome'
+start hyprland tools/test-hyprland
+wait
+failed=0
+for name in check x11 uinput wayland portals older newer hyprland; do
+  echo "== $name (exit $(cat "$logs/$name.status"))"
+  tail -n 200 "$logs/$name"
+  [ "$(cat "$logs/$name.status")" = 0 ] || failed=1
+done
+exit "$failed"

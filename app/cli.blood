@@ -1,0 +1,625 @@
+namespace app
+
+priv const EXIT_OK: u8 = 0
+priv const EXIT_FAILED: u8 = 1
+priv const EXIT_USAGE: u8 = 2
+
+priv const FEWEST_PER_SECOND: f64 = 0.001
+priv const SHORTEST_GAP_MS: f64 = 0.1
+priv const LONGEST_GAP_MS: f64 = 2_592_000_000.0
+priv const MOST_RUN_CLICKS: u64 = 1_000_000_000_000
+priv const WIDEST_ZONE_PX: u64 = 500
+priv const HUMAN_VARIATION: u32 = 25
+priv const QUOTED_CELLS: u64 = 60
+
+priv const HELP: str = """
+Bloodclicker clicks the mouse or presses a key for you.
+
+Usage:
+  bloodclicker                 Open the window
+  bloodclicker run [OPTIONS]   Click until you stop it or a limit is reached
+  bloodclicker profiles        List the saved profiles (--json)
+  bloodclicker keys            List the names that --key and --start-key know
+  bloodclicker check           Show what this computer allows (--json)
+  bloodclicker toggle          Start or stop a running Bloodclicker (Linux)
+  bloodclicker --help          Show this text
+  bloodclicker --version       Show the version
+
+What to press:
+  --profile NAME       Start from a saved profile; the other options change it
+  --key NAME           Button or key to press: left, right, middle, space, f5 ...
+  --taps N             Taps in each click, 1 to 10; 2 is a double click
+  --hold PERCENT       How much of each click it stays down, 1 to 95
+                       (default a short press, at most 0.1 seconds)
+
+How fast:
+  --cps N              Clicks per second, up to 10000 (default 20)
+  --every TIME         One click every 100ms, 2s, 5m or 1h
+  --random PERCENT     Vary the time between clicks, 0 to 95
+  --human              Vary it the way a person does (by 25 percent, unless --random is given)
+
+Where:
+  --at X,Y             Click at this point; repeat it to visit several in turn
+  --scatter PX         Land up to this far from each point, 0 to 500
+
+When to begin and stop:
+  --delay TIME         Wait before the first click, such as 3s
+  --clicks N           Stop after this many clicks; 0 means no limit
+  --for TIME           Stop after this long, such as 10s; 0s means no limit
+  --corner-stop [PX]   Stop when the pointer goes into a corner of the screen; 0 turns it off
+  --edge-stop [PX]     Stop when the pointer goes to an edge of the screen; 0 turns it off
+  --stop-when-moved    Stop when you move the mouse
+  --start-key KEYS     The key that stops it, such as ctrl+f6 (default F6)
+
+  --json               Print the result as one JSON object
+
+Ctrl+C in the terminal always stops it too.
+Exit status: 0 done or stopped, 1 could not run, 2 wrong usage.
+"""
+
+/// One option of `run`, as a change to a profile.
+@derive(Copy, Eq, Show)
+priv enum Tweak {
+    Speed { amount: f64, unit: click.Unit }
+    Press(click.Key)
+    Taps(u32)
+    HoldShare(u32)
+    Variation(u32)
+    Human
+    ClickLimit(u64)
+    SecondLimit(u64)
+    DelayMs(u64)
+    Point(click.Spot)
+    Scatter(u32)
+    CornerStop(u32)
+    EdgeStop(u32)
+    StopWhenMoved
+    StartKey(click.Chord)
+}
+
+/// What `run` was asked to do. An empty `profile` means that none was named.
+@derive(Eq, Show)
+priv struct RunRequest {
+    profile: str = ""
+    tweaks: Vec<Tweak> = []
+    json: bool = false
+}
+
+/// What the command line asks for.
+@derive(Eq, Show)
+priv enum Command {
+    OpenWindow
+    ShowHelp
+    ShowVersion
+    Run(RunRequest)
+    Toggle
+    ListProfiles { json: bool }
+    ListKeys
+    Check { json: bool }
+    Misused(str)
+}
+
+/// A command line that cannot be understood, and what to type instead.
+priv struct Misuse { why: str }
+
+/// A run that could not begin or go on.
+priv struct Refusal { exit: u8, why: str }
+
+/// Text from outside, safe and short enough to show in a sentence.
+priv fn quoted(raw: str) -> str {
+    let start: view str = raw[0..raw.floor_char_boundary(std.num.min(raw.len(), QUOTED_CELLS * 16))]
+    "\"${shorten(plain(start), QUOTED_CELLS, .End)}\""
+}
+
+/// Reads the command line, without the program name.
+priv fn parse_command(args: [str]) -> Command {
+    try { read_command(args)? } catch { Misuse { why } => .Misused(why) }
+}
+
+priv fn read_command(args: [str]) -> Command fails { Misuse } {
+    if args.is_empty() { return .OpenWindow }
+    if args[0] is "--headless-render" | "--draw-scene" { return .OpenWindow }
+    let rest = args[1..args.len()]
+    for word in rest { if word is "--help" | "-h" { return .ShowHelp } }
+    match args[0] {
+        "--help" | "-h" => .ShowHelp
+        "--version" => .ShowVersion
+        "run" => .Run(read_run(rest)?)
+        "profiles" => .ListProfiles { json: read_only_json("profiles", rest)? }
+        "check" => .Check { json: read_only_json("check", rest)? }
+        "keys" => { refuse_words("keys", rest)?; .ListKeys }
+        "toggle" => { refuse_words("toggle", rest)?; .Toggle }
+        other => fail Misuse { why: "There is no command ${quoted(other)}. See: bloodclicker --help" }
+    }
+}
+
+priv fn refuse_words(command: str, rest: [str]) fails { Misuse } {
+    if !rest.is_empty() { fail Misuse { why: "bloodclicker $command does not take ${quoted(rest[0])}. Leave it out." } }
+}
+
+priv fn read_only_json(command: str, rest: [str]) -> bool fails { Misuse } {
+    for word in rest { if word != "--json" { refuse_words(command, [word.clone()])? } }
+    !rest.is_empty()
+}
+
+priv fn read_run(words: [str]) -> RunRequest fails { Misuse } {
+    let request = RunRequest {}
+    let at: u64 = 0
+    while at < words.len() {
+        let (name, joined) = split_option(words[at])
+        at += 1
+        if !name.starts_with("-") { fail Misuse { why: "${quoted(name)} is not an option of run. Options start with two dashes, such as --cps 10." } }
+        if name is "--json" | "--human" | "--stop-when-moved" {
+            if joined.is_some() { fail Misuse { why: "$name takes no value. Write just $name." } }
+            match name {
+                "--json" => request.json = true
+                "--human" => request.tweaks.push(.Human)
+                _ => request.tweaks.push(.StopWhenMoved)
+            }
+            continue
+        }
+        if !takes_value(name) { fail Misuse { why: "run has no option ${quoted(name)}. See: bloodclicker --help" } }
+        let value = joined
+        if value.is_none() && at < words.len() && !words[at].starts_with("--") {
+            value = .Some(words[at].clone())
+            at += 1
+        }
+        if value.is_none() && name == "--corner-stop" { value = .Some("$CORNER_PX") }
+        if value.is_none() && name == "--edge-stop" { value = .Some("$EDGE_PX") }
+        let given = value ?? ""
+        if given.trim().is_empty() { fail Misuse { why: "$name needs a value, such as: $name ${example_of(name)}" } }
+        if name == "--profile" { request.profile = given } else { request.tweaks.push(read_tweak(name, given)?) }
+    }
+    let points: u64 = 0
+    for t in request.tweaks { if t is .Point(_) { points += 1 } }
+    if points > click.LONGEST_ROUTE {
+        fail Misuse { why: "There are too many points. Give --at at most ${count_text(click.LONGEST_ROUTE)} times." }
+    }
+    request
+}
+
+priv fn split_option(word: str) -> (str, Option<str>) {
+    if !word.starts_with("--") { return (word.clone(), .None) }
+    let at = word.find("=") catch { NotFound { .. } => return (word.clone(), .None) }
+    (word[0..at].clone(), .Some(word[at + 1..word.len()].clone()))
+}
+
+priv fn takes_value(name: str) -> bool { !example_of(name).is_empty() }
+
+/// A value that works for the option, or nothing when `run` has no such option.
+priv fn example_of(name: str) -> str {
+    match name {
+        "--profile" => "Default"
+        "--cps" => "10"
+        "--every" => "100ms"
+        "--key" => "left"
+        "--taps" => "2"
+        "--hold" => "50"
+        "--random" => "20"
+        "--clicks" => "100"
+        "--for" => "10s"
+        "--delay" => "3s"
+        "--at" => "400,300"
+        "--scatter" => "5"
+        "--corner-stop" => "$CORNER_PX"
+        "--edge-stop" => "$EDGE_PX"
+        "--start-key" => "ctrl+f6"
+        _ => ""
+    }
+}
+
+priv fn read_tweak(name: str, value: str) -> Tweak fails { Misuse } {
+    match name {
+        "--cps" => {
+            let amount = number_in(value) ?? 0.0
+            if amount < FEWEST_PER_SECOND || amount > click.FASTEST_PER_SECOND {
+                fail Misuse { why: "--cps must be a number from 0.001 to 10000, not ${quoted(value)}. For slower clicks use --every, such as --every 1h." }
+            }
+            .Speed { amount, unit: .PerSecond }
+        }
+        "--every" => {
+            let (amount, unit) = read_time(name, value)?
+            let ms = in_milliseconds(amount, unit)
+            if ms < SHORTEST_GAP_MS || ms > LONGEST_GAP_MS { fail Misuse { why: "--every must be from 0.1ms to 720h, not ${quoted(value)}." } }
+            .Speed { amount, unit }
+        }
+        "--key" => {
+            let .Some(key) = click.key_named(value) else { fail unknown_key(name, value) }
+            .Press(key)
+        }
+        "--start-key" => {
+            let .Some(chord) = click.chord_named(value) else { fail unknown_key(name, value) }
+            .StartKey(chord)
+        }
+        "--taps" => .Taps(read_whole(name, value, 1, 10)?.to_u32())
+        "--hold" => .HoldShare(read_whole(name, without_percent(value), 1, 95)?.to_u32())
+        "--random" => .Variation(read_whole(name, without_percent(value), 0, 95)?.to_u32())
+        "--clicks" => .ClickLimit(read_whole(name, value, 0, MOST_RUN_CLICKS)?)
+        "--for" => {
+            let (amount, unit) = read_time(name, value)?
+            let ms = in_milliseconds(amount, unit)
+            if ms % 1000.0 != 0.0 || ms > click.LONGEST_RUN_SECONDS.to_f64() * 1000.0 { fail Misuse { why: "--for must be whole seconds, up to 8760h, not ${quoted(value)}." } }
+            .SecondLimit((ms / 1000.0).to_u64())
+        }
+        "--delay" => {
+            let (amount, unit) = read_time(name, value)?
+            let ms = in_milliseconds(amount, unit)
+            if ms > click.LONGEST_WAIT_MS.to_f64() { fail Misuse { why: "--delay can be at most 24h, not ${quoted(value)}." } }
+            .DelayMs(ms.round().to_u64())
+        }
+        "--at" => .Point(read_point(value)?)
+        "--scatter" => .Scatter(read_whole(name, value, 0, WIDEST_ZONE_PX)?.to_u32())
+        "--corner-stop" => .CornerStop(read_whole(name, value, 0, WIDEST_ZONE_PX)?.to_u32())
+        _ => .EdgeStop(read_whole(name, value, 0, WIDEST_ZONE_PX)?.to_u32())
+    }
+}
+
+priv fn unknown_key(name: str, value: str) -> Misuse {
+    let example = if name == "--start-key" { "Write it like f6 or ctrl+shift+f6. " } else { "" }
+    Misuse { why: "$name does not know ${quoted(value)}. ${example}For all the names run: bloodclicker keys" }
+}
+
+priv fn without_percent(value: str) -> str {
+    let text = value.trim()
+    if text.ends_with("%") { text[0..text.len() - 1].clone() } else { text }
+}
+
+priv fn read_whole(name: str, value: str, low: u64, high: u64) -> u64 fails { Misuse } {
+    let n = (try std.num.parse_u64(without_groups(value.trim()) ?? "")).ok()
+    if n is .Some(whole) && whole >= low && whole <= high { return whole }
+    fail Misuse { why: "$name must be a whole number from $low to $high, not ${quoted(value)}." }
+}
+
+/// Reads `100ms`, `2s`, `5m` or `1h`.
+priv fn read_time(name: str, value: str) -> (f64, click.Unit) fails { Misuse } {
+    let text = std.text.ascii_lower_str(value.trim())
+    let (suffix, unit) = if text.ends_with("ms") { ("ms", click.Unit.EveryMillisecond) }
+        else if text.ends_with("s") { ("s", click.Unit.EverySecond) }
+        else if text.ends_with("m") { ("m", click.Unit.EveryMinute) }
+        else if text.ends_with("h") { ("h", click.Unit.EveryHour) }
+        else { fail Misuse { why: "$name needs a time with its unit, such as 100ms, 2s, 5m or 1h, not ${quoted(value)}." } }
+    let .Some(amount) = number_in(text[0..text.len() - suffix.len()]) else {
+        fail Misuse { why: "$name needs a time such as 100ms, 2s, 5m or 1h, not ${quoted(value)}." }
+    }
+    (amount, unit)
+}
+
+priv fn in_milliseconds(amount: f64, unit: click.Unit) -> f64 {
+    match unit {
+        .EverySecond => amount * 1000.0
+        .EveryMinute => amount * 60_000.0
+        .EveryHour => amount * 3_600_000.0
+        _ => amount
+    }
+}
+
+priv fn read_point(value: str) -> click.Spot fails { Misuse } {
+    let parts = value.split(",")
+    if parts.len() == 2 {
+        let x = (try std.num.parse_i32(parts[0].trim())).ok()
+        let y = (try std.num.parse_i32(parts[1].trim())).ok()
+        if x is .Some(left) && y is .Some(top) && is_near(left) && is_near(top) { return click.Spot { x: left, y: top } }
+    }
+    fail Misuse { why: "--at needs two whole numbers from -${click.FARTHEST_PX} to ${click.FARTHEST_PX} with a comma between them, such as 400,300 or -1200,300, not ${quoted(value)}." }
+}
+
+priv fn is_near(place: i32) -> bool { place >= -click.FARTHEST_PX && place <= click.FARTHEST_PX }
+
+/// `base` with the options of the command line on top. Points replace the saved route, and a key goes to every point.
+priv fn tweaked(base: click.Profile, tweaks: [Tweak]) -> click.Profile {
+    let p = base.clone()
+    let has_points = false
+    let has_key = false
+    let has_variation = false
+    let is_human = false
+    for t in tweaks {
+        match t {
+            .Speed { amount, unit } => {
+                p.amount = amount
+                p.unit = unit
+                p.uses_route_waits = false
+            }
+            .Press(key) => {
+                p.key = key
+                has_key = true
+            }
+            .Taps(n) => p.taps = n
+            .HoldShare(percent) => p.hold_percent = percent
+            .Variation(percent) => {
+                p.spread_percent = percent
+                has_variation = true
+            }
+            .Human => is_human = true
+            .ClickLimit(n) => p.click_limit = n
+            .SecondLimit(n) => p.second_limit = n
+            .DelayMs(ms) => p.delay_ms = ms
+            .Point(spot) => {
+                if !has_points { p.route.clear() }
+                has_points = true
+                p.route.push(click.Step { x: spot.x, y: spot.y })
+            }
+            .Scatter(px) => p.scatter_px = px
+            .CornerStop(px) => p.corner_px = px
+            .EdgeStop(px) => p.edge_px = px
+            .StopWhenMoved => p.stops_when_moved = true
+            .StartKey(chord) => p.start = chord
+        }
+    }
+    if has_points {
+        p.follows_route = true
+        p.uses_route_waits = false
+    }
+    if has_points || has_key { for step in mut p.route { step.key = p.key } }
+    if is_human {
+        p.feel = .Human
+        if p.spread_percent == 0 && !has_variation { p.spread_percent = HUMAN_VARIATION }
+    }
+    p
+}
+
+priv fn speed_text(p: click.Profile) -> str {
+    if p.follows_route && p.uses_route_waits { return "with the waits saved in it" }
+    let n = number_text(p.amount)
+    match p.unit {
+        .PerSecond => "$n per second"
+        .PerMinute => "$n per minute"
+        .PerHour => "$n per hour"
+        .PerDay => "$n per day"
+        .EveryMillisecond => "every $n ms"
+        .EverySecond => "every $n s"
+        .EveryMinute => "every $n min"
+        .EveryHour => "every $n h"
+    }
+}
+
+/// What a run of `p` does, as one sentence.
+priv fn work_text(p: click.Profile) -> str {
+    let work = if p.follows_route { if p.route.len() == 1 { "Clicking at ${p.route[0].x},${p.route[0].y}" } else { "Clicking through a route of ${count_text(p.route.len())} points" } }
+        else if p.key.is_mouse() { "Clicking the ${std.text.ascii_lower_str(p.key.name())} at the pointer" }
+        else { "Pressing ${p.key.name()}" }
+    let taps = if p.taps > 1 { ", ${p.taps} taps each" } else { "" }
+    "$work, ${speed_text(p)}$taps."
+}
+
+priv fn limit_text(p: click.Profile) -> str {
+    let limits: Vec<str> = []
+    if p.click_limit > 0 { limits.push(clicks_text(p.click_limit)) }
+    if p.second_limit > 0 { limits.push("${count_text(p.second_limit)} s") }
+    if limits.is_empty() { "" } else { " Stops after ${std.text.join(limits, " or ")}." }
+}
+
+/// The line shown when a run begins.
+priv fn opening_line(p: click.Profile, powers: hands.Powers) -> str {
+    let delay = if p.delay_ms > 0 { " Starts in ${number_text(p.delay_ms.to_f64() / 1000.0)} s." } else { "" }
+    let way_out = if powers.hears_keys { "Press ${p.start.name()} or Ctrl+C to stop." } else { "Press Ctrl+C here to stop." }
+    "${work_text(p)}${limit_text(p)}$delay $way_out"
+}
+
+/// Why `p` cannot run on this computer. Empty when it can.
+priv fn run_trouble(p: click.Profile, powers: hands.Powers) -> str {
+    if !powers.clicks { return powers.trouble() }
+    if p.follows_route && !powers.moves_pointer { return "This desktop does not let programs move the pointer. Leave out --at, or pick a profile that clicks at the pointer." }
+    p.trouble()
+}
+
+priv fn has_deaf_safety_stop(p: click.Profile, powers: hands.Powers) -> bool {
+    !powers.knows_pointer && (p.corner_px > 0 || p.edge_px > 0 || p.stops_when_moved)
+}
+
+priv fn folded_name(name: str) -> str { std.text.ascii_lower_str(plain(name)) }
+
+/// The profile called `name`, preferring one written exactly like that.
+priv fn profile_named(profiles: [click.Profile], name: str) -> Option<click.Profile> {
+    for p in profiles { if p.name == name { return .Some(p.clone()) } }
+    for p in profiles { if folded_name(p.name) == folded_name(name) { return .Some(p.clone()) } }
+    .None
+}
+
+priv fn base_profile(name: str) -> click.Profile needs { std.sys.Env, std.sys.Fs } fails { Refusal } {
+    if name.is_empty() { return click.Profile {} }
+    let settings = peek(settings_folder())
+    if !settings.note.is_empty() { fail Refusal { exit: EXIT_FAILED, why: settings.note } }
+    let .Some(found) = profile_named(settings.saved.profiles, name) else {
+        fail Refusal { exit: EXIT_FAILED, why: "There is no profile called ${quoted(name)}. To see their names run: bloodclicker profiles" }
+    }
+    found
+}
+
+priv fn profile_for(request: RunRequest, powers: hands.Powers) -> click.Profile needs { std.sys.Env, std.sys.Fs } fails { Refusal } {
+    let p = tweaked(base_profile(request.profile)?, request.tweaks)
+    let has_scatter = request.tweaks.any({ t => t is .Scatter(px) && px > 0 })
+    if has_scatter && !p.follows_route { fail Refusal { exit: EXIT_USAGE, why: "--scatter needs a point to land around. Add one, such as --at 400,300." } }
+    let trouble = run_trouble(p, powers)
+    if !trouble.is_empty() { fail Refusal { exit: EXIT_FAILED, why: trouble } }
+    p
+}
+
+priv fn print_out(text: str) needs { std.sys.Stdio } {
+    let _reader_gone = try std.sys.Stdio.write_out_no_sigpipe(std.bytes.of_str(text).view_of())
+}
+
+priv fn close_signals(move watcher: std.sys.SignalWatcher) needs { std.sys.Signals } {
+    let _already_closed = try std.sys.Signals.close(move watcher)
+}
+
+priv fn was_interrupted(watcher: std.sys.SignalWatcher) -> bool needs { std.sys.Signals } {
+    let signal = std.sys.Signals.try_recv(watcher) catch { std.sys.IoError { .. } => .None }
+    signal.is_some()
+}
+
+@derive(std.Json)
+priv struct RunLine { end: str, clicks: u64, seconds: f64, per_second: f64 }
+
+priv fn end_name(end: click.End) -> str {
+    match end {
+        .Asked => "asked"
+        .StartKey => "start_key"
+        .Clicks => "clicks"
+        .Time => "time"
+        .Corner => "corner"
+        .Edge => "edge"
+        .Moved => "moved"
+        .Refused => "refused"
+        .OffScreen { .. } => "off_screen"
+        .OutOfReach { .. } => "out_of_reach"
+        .InStopZone { .. } => "in_stop_zone"
+    }
+}
+
+priv fn thousandths(x: f64) -> f64 { (x * 1000.0).round() / 1000.0 }
+
+priv fn run_line(r: click.Report) -> str {
+    std.json.encode(RunLine {
+        end: end_name(r.end), clicks: r.tally.clicks
+        seconds: thousandths(r.tally.elapsed_ns.to_f64() / 1_000_000_000.0), per_second: thousandths(r.tally.rate())
+    })
+}
+
+priv const MOST_WAITING_SIGNALS: u64 = 16
+priv const STUCK_PATIENCE_NS: u64 = 60_000_000_000
+
+priv fn run_clicker(request: RunRequest) -> u8
+    needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Signals, click.Hands, hands.System } fails { Refusal }
+{
+    let powers = hands.System.powers()
+    let p = profile_for(request, powers)?
+    let watcher = std.sys.Signals.open([.Int, .Term, .Hup, .Quit]) catch {
+        std.sys.IoError { .. } => fail Refusal { exit: EXIT_FAILED, why: "Nothing was clicked, because Ctrl+C could not be set up. Try again." }
+    }
+    defer close_signals(move watcher)
+    if has_deaf_safety_stop(p, powers) { std.sys.Stdio.eprintln("This desktop hides where the pointer is, so corners, edges and moving the mouse will not stop it.") }
+    let opening = opening_line(p, powers)
+    if request.json { std.sys.Stdio.eprintln(opening) } else { print_out("$opening\n") }
+    hands.System.listen_for(p.start)
+    let claim = claim_run(settings_folder())
+    defer Claim.release(move claim)
+    let told = click.Pause.Nothing
+    let report = click.run(p, std.sys.Clock.now(), false, { => was_interrupted(watcher) }) { t =>
+        if t.pause != told && t.pause != .Nothing { std.sys.Stdio.eprintln("Waiting. ${pause_text(t.pause)}.") }
+        told = t.pause
+    }
+    if report.end == .StartKey { click.wait_until_up(p.start.key, { => was_interrupted(watcher) }) }
+    if report.stuck is .Some(key) {
+        std.sys.Stdio.eprintln("${key.name()} may still be down, because the system will not let it go. Still trying for a minute. Press Ctrl+C to give up.")
+        for _ in 0..MOST_WAITING_SIGNALS { let _ = was_interrupted(watcher) }
+        let until = std.sys.Clock.now() + STUCK_PATIENCE_NS
+        if click.keep_letting_go(key, { => was_interrupted(watcher) || std.sys.Clock.now() >= until }) { report.stuck = .None }
+    }
+    let has_failed = report.end.is_failure()
+    if request.json { print_out("${run_line(report)}\n") } else if !has_failed { print_out("${report_text(report, p)}\n") }
+    if has_failed { fail Refusal { exit: EXIT_FAILED, why: outcome_text(report, p, hands.System.powers()) } }
+    EXIT_OK
+}
+
+@derive(std.Json)
+priv struct ProfileLine { name: str, is_open: bool, does: str, key: str, start_key: str, points: u64, trouble: str }
+
+@derive(std.Json)
+priv struct ProfileList { profiles: Vec<ProfileLine> }
+
+priv fn list_profiles(json: bool) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs } {
+    let settings = peek(settings_folder())
+    if !settings.note.is_empty() {
+        std.sys.Stdio.eprintln("bloodclicker: ${settings.note}")
+        return EXIT_FAILED
+    }
+    let saved = settings.saved
+    let lines: Vec<ProfileLine> = []
+    for i in 0..saved.profiles.len() {
+        let p = saved.profiles[i].clone()
+        lines.push(ProfileLine {
+            name: p.name.clone(), is_open: i == saved.open, does: work_text(p), key: p.key.name(), start_key: p.start.name()
+            points: if p.follows_route { p.route.len() } else { 0 }, trouble: p.trouble()
+        })
+    }
+    if json {
+        print_out("${std.json.encode(ProfileList { profiles: lines })}\n")
+        return EXIT_OK
+    }
+    let text = ""
+    for line in lines { text.push("${plain(line.name)}: ${line.does} Start key: ${line.start_key}.\n") }
+    print_out(text)
+    EXIT_OK
+}
+
+priv fn key_list() -> str {
+    let text = ""
+    for row in click.KEYS { text.push("${row.name}\n") }
+    text
+}
+
+@derive(std.Json)
+priv struct CheckLine { clicks: bool, hears_keys: bool, knows_pointer: bool, moves_pointer: bool, is_wayland: bool, advice: Vec<str> }
+
+/// What does not work on this computer, and what to do about it.
+priv fn advice_for(powers: hands.Powers) -> Vec<str> {
+    let advice: Vec<str> = []
+    let trouble = powers.trouble()
+    if !trouble.is_empty() { advice.push(trouble) }
+    let way_out = if powers.is_wayland { " Sign in to an X11 session if you need that." } else { "" }
+    if !powers.knows_pointer { advice.push("This desktop hides where the pointer is, so --corner-stop, --edge-stop and --stop-when-moved do nothing.$way_out") }
+    if !powers.moves_pointer { advice.push("This desktop does not let programs move the pointer, so --at and saved routes do not work.$way_out") }
+    advice
+}
+
+priv fn yes_no(b: bool) -> str { if b { "yes" } else { "no" } }
+
+priv fn check_text(powers: hands.Powers) -> str {
+    let advice = advice_for(powers)
+    let ending = if advice.is_empty() { "Everything works here." } else { std.text.join(advice, "\n") }
+    """
+Click and press keys:       ${yes_no(powers.clicks)}
+Hear the start key:         ${yes_no(powers.hears_keys)}
+See where the pointer is:   ${yes_no(powers.knows_pointer)}
+Move the pointer:           ${yes_no(powers.moves_pointer)}
+
+$ending
+
+"""
+}
+
+priv fn check_computer(json: bool) -> u8 needs { std.sys.Stdio, hands.System } {
+    let powers = hands.System.powers()
+    if json {
+        print_out("${std.json.encode(CheckLine {
+            clicks: powers.clicks, hears_keys: powers.hears_keys, knows_pointer: powers.knows_pointer, moves_pointer: powers.moves_pointer
+            is_wayland: powers.is_wayland, advice: advice_for(powers)
+        })}\n")
+    } else { print_out(check_text(powers)) }
+    if powers.clicks { EXIT_OK } else { EXIT_FAILED }
+}
+
+priv fn toggle_running() -> u8 needs { std.sys.Stdio, hands.System } {
+    if std.os.target() is .Windows {
+        std.sys.Stdio.eprintln("toggle works only on Linux. On Windows, press the start key instead. It is F6 unless you changed it.")
+        return EXIT_FAILED
+    }
+    if hands.System.nudge() { return EXIT_OK }
+    std.sys.Stdio.eprintln("No running Bloodclicker heard this. Start it first, from the same desktop session.")
+    EXIT_FAILED
+}
+
+/// Runs what the command line asks for in the terminal. `.None` when it asks for the window.
+pub fn run_command(args: [str]) -> Option<u8>
+    needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Signals, click.Hands, hands.System }
+{
+    match parse_command(args) {
+        .OpenWindow => .None
+        .ShowHelp => { print_out("$HELP\n"); .Some(EXIT_OK) }
+        .ShowVersion => { print_out("bloodclicker $VERSION\n"); .Some(EXIT_OK) }
+        .ListKeys => { print_out(key_list()); .Some(EXIT_OK) }
+        .ListProfiles { json } => .Some(list_profiles(json))
+        .Check { json } => .Some(check_computer(json))
+        .Toggle => .Some(toggle_running())
+        .Misused(why) => { std.sys.Stdio.eprintln("bloodclicker: $why"); .Some(EXIT_USAGE) }
+        .Run(request) => {
+            let status = run_clicker(request) catch {
+                Refusal { exit, why } => {
+                    std.sys.Stdio.eprintln("bloodclicker: $why")
+                    exit
+                }
+            }
+            .Some(status)
+        }
+    }
+}

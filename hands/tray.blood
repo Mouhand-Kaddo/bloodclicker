@@ -1,0 +1,71 @@
+namespace hands
+
+pub shareable extern service Libtray {
+    @target(os: "windows")
+    priv fn begin() -> i32 = "bloodclicker_tray_begin"
+    @target(os: "windows")
+    priv fn show(shown: i32, beating: i32, key: [u8], tip: [u8]) -> i32 = "bloodclicker_tray_show"
+    @target(os: "windows")
+    priv fn say(text: [u8]) = "bloodclicker_tray_say"
+    @target(os: "windows")
+    priv fn alert(text: [u8]) = "bloodclicker_tray_alert"
+    @target(os: "windows")
+    priv fn asked() -> u32 = "bloodclicker_tray_asked"
+    @target(os: "windows")
+    priv fn end() = "bloodclicker_tray_end"
+}
+
+priv const ASK_OPEN: u32 = 1
+priv const ASK_GO: u32 = 2
+priv const ASK_QUIT: u32 = 4
+
+/// What someone wants from the icon next to the clock.
+@derive(Copy, Eq, Show)
+pub enum Ask { Open, Go, Quit }
+
+/// How the icon should look: `key` is what starts and stops, and `tip` what it says when the pointer rests on it.
+pub struct TrayLook { pub shown: bool, pub beating: bool, pub key: str, pub tip: str }
+
+pub shareable service Tray {
+    fn is_supported() -> bool;
+    /// False when another window of this program is open. That one has been asked to come forward.
+    fn begin() -> bool;
+    /// Changes how the icon looks. True once it can be seen, so that a hidden window can be found again.
+    fn show(look: TrayLook) -> bool;
+    /// Shows a short message next to the icon.
+    fn say(text: str);
+    /// Shows a message of its own and waits until it is read, for when there is no window to say it in.
+    fn alert(text: str);
+    fn asked() -> Vec<Ask>;
+    fn end();
+}
+
+priv fn asks_from(bits: u32) -> Vec<Ask> {
+    let asks: Vec<Ask> = []
+    if bits & ASK_OPEN != 0 { asks.push(.Open) }
+    if bits & ASK_GO != 0 { asks.push(.Go) }
+    if bits & ASK_QUIT != 0 { asks.push(.Quit) }
+    asks
+}
+
+pub layer WindowsTray: Tray needs { Libtray } {
+    fn is_supported() -> bool { true }
+    fn begin() -> bool { if std.os.target() is .Windows { Libtray.begin() != 0 } else { true } }
+    fn show(look: TrayLook) -> bool {
+        if std.os.target() is .Windows { Libtray.show(if look.shown { 1 } else { 0 }, if look.beating { 1 } else { 0 }, std.bytes.of_str(look.key), std.bytes.of_str(look.tip)) != 0 } else { false }
+    }
+    fn say(text: str) { if std.os.target() is .Windows { Libtray.say(std.bytes.of_str(text)) } }
+    fn alert(text: str) { if std.os.target() is .Windows { Libtray.alert(std.bytes.of_str(text)) } }
+    fn asked() -> Vec<Ask> { if std.os.target() is .Windows { asks_from(Libtray.asked()) } else { [] } }
+    fn end() { if std.os.target() is .Windows { Libtray.end() } }
+}
+
+pub layer NoTray: Tray {
+    fn is_supported() -> bool { false }
+    fn begin() -> bool { true }
+    fn show(_look: TrayLook) -> bool { false }
+    fn say(_text: str) {}
+    fn alert(_text: str) {}
+    fn asked() -> Vec<Ask> { [] }
+    fn end() {}
+}

@@ -1,0 +1,129 @@
+namespace click
+
+/// How a speed is written: so many clicks in a span, or one click every so often.
+@derive(Copy, Eq, Show, std.Json)
+pub enum Unit { PerSecond, PerMinute, PerHour, PerDay, EveryMillisecond, EverySecond, EveryMinute, EveryHour }
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum Feel { Even, Human }
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum Trigger { Toggle, Hold }
+
+/// One place in a route, and how long to wait there before the next.
+@derive(Copy, Eq, Show, std.Json)
+pub struct Step {
+    pub x: i32
+    pub y: i32
+    pub key: Key = LEFT
+    pub wait_ms: u64 = 500
+}
+
+@derive(Eq, Show, std.Json)
+pub struct Profile {
+    pub name: str = "Default"
+    pub key: Key = LEFT
+    pub taps: u32 = 1
+    pub amount: f64 = 20.0
+    pub unit: Unit = .PerSecond
+    pub spread_percent: u32 = 0
+    pub feel: Feel = .Even
+    /// How much of each click the button stays down. Zero is a short press: half of the click, but never longer than `SHORT_PRESS_NS`.
+    pub hold_percent: u32 = 0
+    pub follows_route: bool = false
+    pub route: Vec<Step> = []
+    pub uses_route_waits: bool = true
+    pub scatter_px: u32 = 0
+    pub click_limit: u64 = 0
+    pub second_limit: u64 = 0
+    pub delay_ms: u64 = 0
+    pub start: Chord = Chord { key: F6 }
+    pub trigger: Trigger = .Toggle
+    pub corner_px: u32 = 0
+    pub edge_px: u32 = 0
+    pub stops_when_moved: bool = false
+}
+
+pub const FASTEST_PER_SECOND: f64 = 10_000.0
+pub const LONGEST_ROUTE: u64 = 10_000
+pub const LONGEST_WAIT_MS: u64 = 86_400_000
+pub const LONGEST_RUN_SECONDS: u64 = 31_536_000
+/// How far from the main screen a point can be. X11 cannot count much further.
+pub const FARTHEST_PX: i32 = 32_000
+priv const SHORT_PRESS_NS: u64 = 100_000_000
+priv const SECOND_NS: f64 = 1_000_000_000.0
+priv const LONGEST_GAP_NS: f64 = 2_592_000_000_000_000.0
+
+/// The average time from one click to the next.
+pub fn gap_ns(amount: f64, unit: Unit) -> f64 {
+    if !(amount > 0.0) { return LONGEST_GAP_NS }
+    let raw = match unit {
+        .PerSecond => SECOND_NS / amount
+        .PerMinute => 60.0 * SECOND_NS / amount
+        .PerHour => 3_600.0 * SECOND_NS / amount
+        .PerDay => 86_400.0 * SECOND_NS / amount
+        .EveryMillisecond => amount * 1_000_000.0
+        .EverySecond => amount * SECOND_NS
+        .EveryMinute => amount * 60.0 * SECOND_NS
+        .EveryHour => amount * 3_600.0 * SECOND_NS
+    }
+    std.num.clamp(raw, SECOND_NS / FASTEST_PER_SECOND, LONGEST_GAP_NS)
+}
+
+pub fn Profile.gap_ns(p: Profile) -> f64 { gap_ns(p.amount, p.unit) }
+
+/// How long the button stays down in a tap that has `slot` nanoseconds.
+pub fn Profile.held_ns(p: Profile, slot: u64) -> u64 {
+    if p.hold_percent == 0 { std.num.min(slot / 2, SHORT_PRESS_NS) } else { slot * p.hold_percent.to_u64() / 100 }
+}
+
+/// The average time between clicks this profile really gives, with the waits of its route when it uses them.
+pub fn Profile.pace_ns(p: Profile) -> f64 {
+    if !p.follows_route || !p.uses_route_waits || p.route.is_empty() { return p.gap_ns() }
+    let total = 0.0
+    for s in p.route { total += std.num.max(s.wait_ms, 1).to_f64() * 1_000_000.0 }
+    total / p.route.len().to_f64()
+}
+
+/// Why this profile cannot run, in words for the person using it. Empty when it can.
+pub fn Profile.trouble(p: Profile) -> str {
+    if !(p.amount > 0.0) || !p.amount.is_finite() { return "Set a speed above zero." }
+    if p.follows_route {
+        for i in 0..p.route.len() { if facts_of(p.route[i].key).is_none() { return "Point ${i + 1} presses a key this version does not know. Change its button." } }
+    }
+    let clicked: Vec<Key> = if p.follows_route { [s.key for s in p.route] } else { [p.key] }
+    if facts_of(p.start.key).is_none() || clicked.any({ k => facts_of(k).is_none() }) { return "This profile uses a key this version does not know. Pick the keys again." }
+    if p.follows_route && p.route.is_empty() { return "Add at least one point, or click at the pointer instead." }
+    if clicked.contains(p.start.key) { return "${p.start.key.name()} cannot both start the clicker and be what it presses. Change one of them." }
+    if std.os.windows() && p.start.key.is_on_number_pad() && (p.start.mods.shift || clicked.any({ k => has(SHIFT_KEYS, k) })) {
+        return "Shift changes what the number pad does, so it does not go together with ${p.start.key.name()} as the start key. Pick another start key."
+    }
+    if std.os.windows() && clicked.any({ k => other_name_of(k) == .Some(p.start.key) || other_name_of(p.start.key) == .Some(k) }) {
+        return "Windows cannot always tell ${p.start.key.name()} on the number pad from the same key elsewhere, so one cannot start the clicker while it presses the other. Change one of them."
+    }
+    for k in clicked {
+        if p.start.has_mod(k) { return "${k.name()} is part of the start key ${p.start.name()}, so it cannot be what is pressed. Change one of them." }
+    }
+    if p.start.key == LEFT || p.start.key == RIGHT { return "The left and right buttons cannot start the clicker. Pick another key." }
+    ""
+}
+
+priv fn on_screen(place: i32) -> i32 { std.num.clamp(place, -FARTHEST_PX, FARTHEST_PX) }
+
+/// `p` with every number inside the range the clicker can honour, for profiles that were edited by hand.
+pub fn Profile.tidied(p: Profile) -> Profile {
+    let route = [Step { x: on_screen(s.x), y: on_screen(s.y), wait_ms: std.num.min(s.wait_ms, LONGEST_WAIT_MS), ..s } for s in p.route]
+    route.truncate(LONGEST_ROUTE)
+    Profile {
+        taps: std.num.clamp(p.taps, 1, 10)
+        spread_percent: std.num.min(p.spread_percent, 95)
+        hold_percent: std.num.min(p.hold_percent, 95)
+        scatter_px: std.num.min(p.scatter_px, 500)
+        corner_px: std.num.min(p.corner_px, 500)
+        edge_px: std.num.min(p.edge_px, 500)
+        delay_ms: std.num.min(p.delay_ms, LONGEST_WAIT_MS)
+        second_limit: std.num.min(p.second_limit, LONGEST_RUN_SECONDS)
+        route
+        ..p.clone()
+    }
+}

@@ -1,0 +1,46 @@
+namespace app
+
+/// A key as the window hears it, and which key that is.
+@derive(Copy, Eq, Show)
+priv struct TypedKey { heard: ui.KeyIn, key: click.Key }
+
+priv const NAMED_KEYS: [(ui.KeyIn, str); 14] = [
+    (ui.KeyIn.Tab, "Tab"), (ui.KeyIn.Enter, "Enter"), (ui.KeyIn.Backspace, "Backspace"), (ui.KeyIn.Space, "Space"), (ui.KeyIn.Insert, "Insert")
+    (ui.KeyIn.Delete, "Delete"), (ui.KeyIn.Home, "Home"), (ui.KeyIn.End, "End"), (ui.KeyIn.PageUp, "Page up"), (ui.KeyIn.PageDown, "Page down")
+    (ui.KeyIn.Left, "Left arrow"), (ui.KeyIn.Right, "Right arrow"), (ui.KeyIn.Up, "Up"), (ui.KeyIn.Down, "Down")
+]
+priv const PLAIN_KEYS: str = "abcdefghijklmnopqrstuvwxyz0123456789"
+priv const SIGNS: [(str, str); 11] = [
+    ("-", "Minus"), ("=", "Equals"), ("[", "Left bracket"), ("]", "Right bracket"), (";", "Semicolon"), ("'", "Quote"), ("`", "Backtick"), ("\\", "Backslash")
+    (",", "Comma"), (".", "Period"), ("/", "Slash")
+]
+
+priv fn typed_as(mut into: Vec<TypedKey>, heard: ui.KeyIn, name: str) {
+    if click.key_named(name) is .Some(key) { into.push(TypedKey { heard, key }) }
+}
+
+/// Every key that can be typed into the window. A letter typed with Shift arrives as a capital.
+pub fn typed_keys() -> Vec<TypedKey> {
+    let all: Vec<TypedKey> = []
+    for row in NAMED_KEYS { typed_as(mut all, row.0, row.1) }
+    for n in 1u8..=12 { typed_as(mut all, .F { n }, "F$n") }
+    for i in 0..PLAIN_KEYS.len() {
+        let name = PLAIN_KEYS[i..i + 1]
+        typed_as(mut all, .Char { ch: PLAIN_KEYS.byte(i).to_u32() }, name)
+        if name >= "a" { typed_as(mut all, .Char { ch: PLAIN_KEYS.byte(i).to_u32() - 32 }, name) }
+    }
+    for row in SIGNS { typed_as(mut all, .Char { ch: row.0.byte(0).to_u32() }, row.1) }
+    all
+}
+
+/// Takes the next key from the window itself, for desktops that tell a program of no key but its start key.
+/// `ui` calls Ctrl `cmd` there.
+pub fn hear_in_window(mut v: ui.View<Msg>) {
+    v.key(ui.KeyIn.Escape, ui.Mods {}, .GiveUp)
+    for typed in typed_keys() {
+        for bits in 0u32..8 {
+            let mods = click.Mods { ctrl: bits & 1 != 0, alt: bits & 2 != 0, shift: bits & 4 != 0 }
+            v.key(typed.heard, ui.Mods { cmd: mods.ctrl, opt: mods.alt, shift: mods.shift }, .KeyTyped(click.Chord { key: typed.key, mods }))
+        }
+    }
+}

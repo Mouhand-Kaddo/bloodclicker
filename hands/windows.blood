@@ -1,0 +1,219 @@
+namespace hands
+
+@repr(C)
+@derive(Copy)
+priv struct MouseInput {
+    kind: u32
+    gap: u32
+    dx: i32
+    dy: i32
+    data: u32
+    flags: u32
+    time: u32
+    tail_gap: u32
+    extra: u64
+}
+
+@repr(C)
+@derive(Copy)
+priv struct KeyInput {
+    kind: u32
+    gap: u32
+    vk: u16
+    scan: u16
+    flags: u32
+    time: u32
+    tail_gap: u32
+    extra: u64
+    unused: u64
+}
+
+@repr(C)
+@derive(Copy)
+priv struct Point { x: i32, y: i32 }
+
+pub shareable extern service Win32 {
+    @target(os: "windows")
+    priv fn send_mouse(count: u32, @ptr inputs: [MouseInput], size: i32) -> u32 = "SendInput"
+    @target(os: "windows")
+    priv fn send_keys(count: u32, @ptr inputs: [KeyInput], size: i32) -> u32 = "SendInput"
+    @target(os: "windows")
+    priv fn key_state(vk: i32) -> i16 = "GetAsyncKeyState"
+    @target(os: "windows")
+    priv fn cursor(mut at: Point) -> i32 = "GetCursorPos"
+    @target(os: "windows")
+    priv fn set_cursor(x: i32, y: i32) -> i32 = "SetCursorPos"
+    @target(os: "windows")
+    priv fn metric(index: i32) -> i32 = "GetSystemMetrics"
+    @target(os: "windows")
+    priv fn scan_code(vk: u32, kind: u32) -> u32 = "MapVirtualKeyW"
+    @target(os: "windows")
+    priv fn window_at(move at: Point) -> u64 = "WindowFromPoint"
+    @target(os: "windows")
+    priv fn is_own_window(window: u64) -> i32 = "bloodclicker_is_own_window"
+    @target(os: "windows")
+    priv fn window_with_focus() -> u64 = "GetForegroundWindow"
+    @target(os: "windows")
+    priv fn has_amd_driver() -> i32 = "bloodclicker_has_amd_driver"
+    @target(os: "windows")
+    priv fn time_spent() -> u64 = "bloodclicker_time_spent"
+    @target(os: "windows")
+    priv fn screen(number: i32, mut left: i32, mut top: i32, mut right: i32, mut bottom: i32) -> i32 = "bloodclicker_screen"
+}
+
+priv const INPUT_SIZE: i32 = 40
+priv const INPUT_MOUSE: u32 = 0
+priv const INPUT_KEYBOARD: u32 = 1
+priv const KEY_EXTENDED: u32 = 1
+priv const KEY_UP: u32 = 2
+priv const KEY_SCAN_CODE: u32 = 8
+priv const VK_TO_SCAN_CODE_EXTENDED: u32 = 4
+priv const EXTENDED_PLACE: u32 = 0xe000
+priv const PRINT_SCREEN_PLACE: u32 = 0xe037
+priv const VK_CLEAR: i32 = 0x0c
+priv const NUMPAD_5: u16 = 76
+priv const VK_PAUSE: u16 = 0x13
+priv const VK_PAGE_UP: u16 = 0x21
+priv const VK_DOWN: u16 = 0x28
+priv const VK_PRINT_SCREEN: u16 = 0x2c
+priv const VK_INSERT: u16 = 0x2d
+priv const VK_DELETE: u16 = 0x2e
+priv const X_BUTTON_1: u32 = 1
+priv const X_BUTTON_2: u32 = 2
+priv const SWAPPED_BUTTONS: i32 = 23
+
+/// The button under the finger that does what `key` says. `SendInput` and `GetAsyncKeyState` both speak of fingers, and `swapped` is the left-handed setting.
+priv fn finger_button(key: click.Key, swapped: bool) -> click.Key {
+    if !swapped { key } else if key == click.LEFT { click.RIGHT } else if key == click.RIGHT { click.LEFT } else { key }
+}
+
+/// The flag and data `SendInput` wants for a mouse button.
+priv fn mouse_facts(s: click.Stroke, swapped: bool) -> (u32, u32) {
+    match finger_button(s.key, swapped).code {
+        272 => (if s.down { 0x2 } else { 0x4 }, 0)
+        273 => (if s.down { 0x8 } else { 0x10 }, 0)
+        274 => (if s.down { 0x20 } else { 0x40 }, 0)
+        275 => (if s.down { 0x80 } else { 0x100 }, X_BUTTON_1)
+        _ => (if s.down { 0x80 } else { 0x100 }, X_BUTTON_2)
+    }
+}
+
+priv fn mouse_input(s: click.Stroke, swapped: bool) -> MouseInput {
+    let (flags, data) = mouse_facts(s, swapped)
+    MouseInput { kind: INPUT_MOUSE, gap: 0, dx: 0, dy: 0, data, flags, time: 0, tail_gap: 0, extra: 0 }
+}
+
+/// The scan code to send for a key, from what `MapVirtualKeyW` says. Windows answers for the number pad where the arrow block was meant,
+/// with Alt held for Print Screen, and with the code of right Ctrl for Pause, which can only be sent by meaning.
+priv fn place_of(vk: u16, mapped: u32) -> u32 {
+    match vk {
+        VK_PAUSE => 0
+        VK_PRINT_SCREEN => PRINT_SCREEN_PLACE
+        _ if vk >= VK_PAGE_UP && vk <= VK_DOWN || vk == VK_INSERT || vk == VK_DELETE => if mapped == 0 { 0 } else { EXTENDED_PLACE | (mapped & 0xff) }
+        _ => mapped
+    }
+}
+
+/// A key as its place on the keyboard, which games listen to, or as its meaning where it has no place.
+priv fn key_input(vk: u16, scan: u32, down: bool) -> KeyInput {
+    let up = if down { 0 } else { KEY_UP }
+    let extended = if scan & 0xff00 == EXTENDED_PLACE { KEY_EXTENDED } else { 0 }
+    let flags = if scan == 0 { up } else { up | KEY_SCAN_CODE | extended }
+    KeyInput { kind: INPUT_KEYBOARD, gap: 0, vk: if scan == 0 { vk } else { 0 }, scan: (scan & 0xff).to_u16(), flags, time: 0, tail_gap: 0, extra: 0, unused: 0 }
+}
+
+priv fn key_stroke(s: click.Stroke) -> Option<KeyInput> needs { Win32 } {
+    if std.os.target() is .Windows {
+        let .Some(facts) = click.facts_of(s.key) else { return .None }
+        .Some(key_input(facts.vk, place_of(facts.vk, Win32.scan_code(facts.vk.to_u32(), VK_TO_SCAN_CODE_EXTENDED)), s.down))
+    } else { .None }
+}
+
+priv fn send_buttons(strokes: [click.Stroke]) -> u64 needs { Win32 } {
+    if std.os.target() is .Windows {
+        let swapped = Win32.metric(SWAPPED_BUTTONS) != 0
+        let inputs = [mouse_input(s, swapped) for s in strokes]
+        Win32.send_mouse(inputs.len().to_u32(), inputs, INPUT_SIZE).to_u64()
+    } else { 0 }
+}
+
+priv fn send_keys(strokes: [click.Stroke]) -> u64 needs { Win32 } {
+    if std.os.target() is .Windows {
+        let inputs: Vec<KeyInput> = []
+        for s in strokes {
+            let .Some(input) = key_stroke(s) else { return 0 }
+            inputs.push(input)
+        }
+        Win32.send_keys(inputs.len().to_u32(), inputs, INPUT_SIZE).to_u64()
+    } else { 0 }
+}
+
+pub layer Windows: click.Hands needs { Win32 } {
+    fn send(strokes: [click.Stroke]) -> u64 {
+        let start: u64 = 0
+        while start < strokes.len() {
+            let is_mouse = strokes[start].key.is_mouse()
+            let end = start + 1
+            while end < strokes.len() && strokes[end].key.is_mouse() == is_mouse { end += 1 }
+            start += if is_mouse { send_buttons(strokes[start..end]) } else { send_keys(strokes[start..end]) }
+            if start < end { return start }
+        }
+        start
+    }
+    fn move_to(spot: click.Spot) -> bool {
+        if std.os.target() is .Windows { Win32.set_cursor(spot.x, spot.y) != 0 } else { false }
+    }
+    fn pointer() -> Option<click.Spot> {
+        if std.os.target() is .Windows {
+            let at = Point { x: 0, y: 0 }
+            if Win32.cursor(mut at) != 0 { .Some(click.Spot { x: at.x, y: at.y }) } else { .None }
+        } else { .None }
+    }
+    fn is_down(key: click.Key) -> bool {
+        if std.os.target() is .Windows {
+            let finger = if key.is_mouse() { finger_button(key, Win32.metric(SWAPPED_BUTTONS) != 0) } else { key }
+            let .Some(facts) = click.facts_of(finger) else { return false }
+            Win32.key_state(facts.vk.to_i32()) < 0
+        } else { false }
+    }
+    fn screens() -> Vec<click.Area> {
+        let all: Vec<click.Area> = []
+        if std.os.target() is .Windows {
+            let a = click.Area { left: 0, top: 0, right: 0, bottom: 0 }
+            while Win32.screen(all.len().to_i32(), mut a.left, mut a.top, mut a.right, mut a.bottom) != 0 { all.push(a) }
+        }
+        all
+    }
+    fn is_over_self() -> bool {
+        if std.os.target() is .Windows {
+            let at = Point { x: 0, y: 0 }
+            if Win32.cursor(mut at) == 0 { return false }
+            Win32.is_own_window(Win32.window_at(at)) != 0
+        } else { false }
+    }
+    fn is_down_by_other_name(key: click.Key) -> bool {
+        if std.os.target() is .Windows {
+            if key.code == NUMPAD_5 { return Win32.key_state(VK_CLEAR) < 0 }
+            let .Some(other) = click.other_name_of(key) else { return false }
+            let .Some(facts) = click.facts_of(other) else { return false }
+            Win32.key_state(facts.vk.to_i32()) < 0
+        } else { false }
+    }
+    fn covers(spot: click.Spot) -> Option<bool> {
+        if std.os.target() is .Windows { .Some(Win32.is_own_window(Win32.window_at(Point { x: spot.x, y: spot.y })) != 0) } else { .None }
+    }
+    fn has_focus() -> bool {
+        if std.os.target() is .Windows { Win32.is_own_window(Win32.window_with_focus()) != 0 } else { false }
+    }
+    fn was_nudged() -> bool { false }
+}
+
+pub layer WindowsSystem: System needs { Win32 } {
+    fn powers() -> Powers { Powers { clicks: true, hears_keys: true, knows_pointer: true, moves_pointer: true, is_wayland: false } }
+    fn nudge() -> bool { false }
+    fn time_spent() -> Option<u64> {
+        if std.os.target() is .Windows {
+            if Win32.has_amd_driver() != 0 { .Some(Win32.time_spent()) } else { .None }
+        } else { .None }
+    }
+}

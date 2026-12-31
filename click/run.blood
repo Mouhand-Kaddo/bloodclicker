@@ -1,0 +1,534 @@
+namespace click
+
+/// Why the clicking ended.
+@derive(Copy, Eq, Show)
+pub enum End {
+    Asked
+    StartKey
+    Clicks
+    Time
+    Corner
+    Edge
+    Moved
+    Refused
+    /// Nothing was clicked, because a point of the route is on no screen. The first point has number 1.
+    OffScreen { number: u64, at: Spot }
+    /// The pointer did not get to a point of the route, so that point was not clicked.
+    OutOfReach { number: u64, at: Spot }
+    /// Nothing was clicked, because a point of the route is where the pointer would stop the run.
+    InStopZone { number: u64, at: Spot }
+}
+
+/// Whether the run ended because it could not go on, and not because it was done or was told to stop.
+pub fn End.is_failure(e: End) -> bool { e is .Refused | .OffScreen { .. } | .OutOfReach { .. } | .InStopZone { .. } }
+
+/// What a run waits for, so as not to click or type into the window of this program, or drag something along.
+@derive(Copy, Eq, Show)
+pub enum Pause { Nothing, PointerElsewhere, FocusElsewhere, ButtonUp, OffPoint { number: u64 } }
+
+/// How far a run has come. `starts_in_ms` is above zero while it still counts down.
+/// Time spent in a pause does not count as `elapsed_ns`.
+@derive(Copy, Eq, Show)
+pub struct Tally {
+    pub clicks: u64 = 0
+    pub elapsed_ns: u64 = 0
+    /// How far the run had come at its first and at its latest click.
+    pub first_ns: u64 = 0
+    pub last_ns: u64 = 0
+    pub starts_in_ms: u64 = 0
+    pub pause: Pause = .Nothing
+}
+
+/// Clicks per second from the first click to the latest. Zero until there are two.
+pub fn Tally.rate(t: Tally) -> f64 {
+    if t.clicks < 2 || t.last_ns <= t.first_ns { 0.0 } else { (t.clicks - 1).to_f64() * 1_000_000_000.0 / (t.last_ns - t.first_ns).to_f64() }
+}
+
+/// Whether there are enough clicks to say how fast they really come.
+pub fn Tally.is_measured(t: Tally) -> bool { t.clicks >= 4 && t.last_ns >= t.first_ns + 1_000 * MILLISECOND }
+
+@derive(Eq, Show)
+pub struct Report {
+    pub end: End
+    pub tally: Tally
+    /// A key that may still be down, because the system kept refusing to let it go. Whoever ran this has to keep trying.
+    pub stuck: Option<Key> = .None
+}
+
+priv const MILLISECOND: u64 = 1_000_000
+/// A desktop can give one press of the start key to this program and also to a shortcut that runs `bloodclicker toggle`.
+/// While a shortcut's key is held, the desktop runs it again and again, for the first time after half a second or a little more.
+/// A toggle that comes within this time of the key, or of the toggle before it, is the same press.
+pub const ECHO_NS: u64 = 750 * MILLISECOND
+priv const LOOK_NS: u64 = 4 * MILLISECOND
+priv const TELL_NS: u64 = 100 * MILLISECOND
+priv const LATEST_NS: u64 = 50 * MILLISECOND
+priv const SPIN_NS: u64 = if std.os.windows() { 700_000 } else { 150_000 }
+priv const NAP_SLACK_NS: u64 = if std.os.windows() { 500_000 } else { 50_000 }
+priv const SHORTEST_NAP_NS: u64 = 50_000
+priv const SPIN_BELOW_NS: u64 = 20 * MILLISECOND
+priv const BATCH_BELOW_NS: u64 = 400_000
+priv const TAP_NS: u64 = 60 * MILLISECOND
+priv const SETTLE_NS: u64 = 3 * MILLISECOND
+priv const NUDGE_PX: i32 = 25
+priv const REST_NS: u64 = 250 * MILLISECOND
+priv const RELEASE_PATIENCE_NS: u64 = 5_000 * MILLISECOND
+priv const KEY_UP_PATIENCE_NS: u64 = 2_000 * MILLISECOND
+priv const RELEASE_RETRY_NS: u64 = 20 * MILLISECOND
+/// How far from a point the pointer may be and still count as on it. Scaled screens round to the nearest pixel.
+priv const NEAR_PX: i32 = 2
+priv const REACH_NS: u64 = 100 * MILLISECOND
+/// Within this time, or within four clicks where that is longer, pushes against a route add up to one movement of the mouse.
+priv const PUSH_NS: u64 = 500 * MILLISECOND
+priv const PUSH_CLICKS: u64 = 4
+/// Pushes that add up to this stop a quick route that has a corner or edge stop, because it never lets the pointer get there.
+priv const SHOVE_PX: i32 = 150
+/// The most that one push counts for, so that a shove takes several.
+priv const ONE_PUSH_PX: i32 = 50
+/// Clicks this far apart leave time to take the pointer to a corner.
+priv const ROOMY_NS: u64 = 1_500 * MILLISECOND
+/// How often to ask again which screens there are, as someone may plug one in.
+priv const SCREENS_NS: u64 = 2_000 * MILLISECOND
+/// More time than this since the last click lets the user take hold of something in between.
+priv const ROUTE_LEAVES_NS: u64 = 20 * MILLISECOND
+priv const POINTER_LEAVES_NS: u64 = 1_500 * MILLISECOND
+priv const CHECK_SELF_NS: u64 = if std.os.windows() { MILLISECOND } else { LOOK_NS }
+
+priv struct Course {
+    p: Profile
+    by_hold: bool
+    watch: Watch
+    /// Until when a toggle is only the echo of the key that started the run.
+    echo_until_ns: u64
+    begun_ns: u64
+    looked_ns: u64
+    told_ns: u64
+    clicks: u64
+    first_ns: u64
+    last_ns: u64
+    expected: Option<Spot>
+    /// Whether the pointer was sent somewhere and has not been seen there yet.
+    is_moving: bool
+    /// Whether the route comes back too soon for the pointer to get to a corner in between.
+    is_quick: bool
+    push_ns: u64
+    pushed_px: i32
+    /// The way of the last push.
+    push: Spot
+    pushed_from_ns: u64
+    check_self_ns: u64
+    stuck: Option<Key>
+    screens: Vec<Area>
+    screens_ns: u64
+    spin_ns: u64
+}
+
+/// The point of the route to click next, and the spot at or near it.
+@derive(Copy)
+priv struct Aim { number: u64, spot: Spot }
+
+priv fn within(value: i32, edge: i32, reach: i32) -> bool { (value - edge).abs() < reach }
+
+/// Whether `at` is in a zone that ends the run. The corners of every screen count, and the edges where no other screen follows.
+pub fn stop_zone(p: Profile, at: Spot, screens: [Area]) -> Option<End> {
+    let corner = p.corner_px.to_i32()
+    let edge = p.edge_px.to_i32()
+    for a in screens {
+        if !a.contains(at) { continue }
+        let last_x = a.right - 1
+        let last_y = a.bottom - 1
+        if (within(at.x, a.left, corner) || within(at.x, last_x, corner)) && (within(at.y, a.top, corner) || within(at.y, last_y, corner)) { return .Some(.Corner) }
+        if within(at.x, a.left, edge) && !is_on_screen(screens, Spot { x: a.left - 1, y: at.y }) { return .Some(.Edge) }
+        if within(at.x, last_x, edge) && !is_on_screen(screens, Spot { x: a.right, y: at.y }) { return .Some(.Edge) }
+        if within(at.y, a.top, edge) && !is_on_screen(screens, Spot { x: at.x, y: a.top - 1 }) { return .Some(.Edge) }
+        if within(at.y, last_y, edge) && !is_on_screen(screens, Spot { x: at.x, y: a.bottom }) { return .Some(.Edge) }
+    }
+    .None
+}
+
+priv fn Course.tally(c: Course, now: u64) -> Tally {
+    Tally { clicks: c.clicks, first_ns: c.first_ns, last_ns: c.last_ns, elapsed_ns: if now > c.begun_ns { now - c.begun_ns } else { 0 } }
+}
+
+priv fn Course.is_out_of_time(c: Course, now: u64) -> bool { c.p.second_limit > 0 && now >= c.begun_ns + c.p.second_limit * 1_000_000_000 }
+
+priv fn pointer_trouble(mut c: Course) -> Option<End> needs { Hands } {
+    if c.p.corner_px == 0 && c.p.edge_px == 0 && !c.p.stops_when_moved { return .None }
+    let .Some(at) = Hands.pointer() else { return .None }
+    if stop_zone(c.p, at, c.screens) is .Some(end) { return .Some(end) }
+    if c.p.stops_when_moved && !c.is_moving {
+        let .Some(was) = c.expected else {
+            c.expected = .Some(at)
+            return .None
+        }
+        if (at.x - was.x).abs() > NUDGE_PX || (at.y - was.y).abs() > NUDGE_PX { return .Some(.Moved) }
+    }
+    .None
+}
+
+/// Adds up how far someone pushed the pointer one way from where the run had put it.
+priv fn note_push(mut c: Course, at: Spot, now: u64) -> Option<End> {
+    let .Some(was) = c.expected else { return .None }
+    let push = Spot { x: at.x - was.x, y: at.y - was.y }
+    let far = std.num.max(push.x.abs(), push.y.abs())
+    if far <= NEAR_PX { return .None }
+    let turned_back = push.x.to_i64() * c.push.x.to_i64() + push.y.to_i64() * c.push.y.to_i64() < 0
+    c.push = push
+    if turned_back || now > c.pushed_from_ns + c.push_ns {
+        c.pushed_px = 0
+        c.pushed_from_ns = now
+    }
+    c.pushed_px += std.num.min(far, ONE_PUSH_PX)
+    let has_zones = c.is_quick && (c.p.corner_px > 0 || c.p.edge_px > 0)
+    if (c.p.stops_when_moved && c.pushed_px > NUDGE_PX) || (has_zones && c.pushed_px >= SHOVE_PX) { .Some(.Moved) } else { .None }
+}
+
+/// Whether the start key, or a toggle in its place, asks for the end of the run.
+priv fn is_called_off(mut c: Course, now: u64) -> bool needs { Hands } {
+    let was_nudged = Hands.was_nudged()
+    if c.by_hold { return c.watch.is_let_go(c.p.start) }
+    c.watch.pressed(c.p.start) || (was_nudged && now >= c.echo_until_ns)
+}
+
+/// Looks for a reason to stop.
+priv fn look(mut c: Course, now: u64, asked: () -> bool, told: (Tally) -> ()) -> Option<End> needs { Hands } {
+    c.looked_ns = now
+    if now >= c.told_ns + TELL_NS {
+        c.told_ns = now
+        told(c.tally(now))
+    }
+    if asked() { return .Some(.Asked) }
+    if is_called_off(mut c, now) { return .Some(.StartKey) }
+    if c.is_out_of_time(now) { return .Some(.Time) }
+    if now >= c.screens_ns + SCREENS_NS {
+        c.screens_ns = now
+        let screens = Hands.screens()
+        if !screens.is_empty() { c.screens = move screens }
+    }
+    pointer_trouble(mut c)
+}
+
+/// Waits for `until`, looking for a reason to stop all the while. The last stretch is spent awake, because sleep is not exact.
+priv fn wait(mut c: Course, until: u64, asked: () -> bool, told: (Tally) -> ()) -> Option<End> needs { Hands, std.sys.Clock } {
+    while true {
+        let now = std.sys.Clock.now()
+        if now >= c.looked_ns + LOOK_NS { if look(mut c, now, asked, told) is .Some(end) { return .Some(end) } }
+        if now >= until { return .None }
+        let left = until - now
+        if left > c.spin_ns { std.sys.Clock.sleep(std.time.nanos(std.num.min(left - c.spin_ns, LOOK_NS))) }
+    }
+    .None
+}
+
+/// Waits for about `until` without staying awake for it. A button may be let go a little early or late, as long as the next click is on time.
+priv fn doze(mut c: Course, until: u64, asked: () -> bool, told: (Tally) -> ()) -> Option<End> needs { Hands, std.sys.Clock } {
+    if c.spin_ns == 0 { return wait(mut c, until, asked, told) }
+    while true {
+        let now = std.sys.Clock.now()
+        if now >= c.looked_ns + LOOK_NS { if look(mut c, now, asked, told) is .Some(end) { return .Some(end) } }
+        if now >= until { return .None }
+        let left = until - now
+        let nap = if left > NAP_SLACK_NS + SHORTEST_NAP_NS { left - NAP_SLACK_NS } else { SHORTEST_NAP_NS }
+        std.sys.Clock.sleep(std.time.nanos(std.num.min(nap, LOOK_NS)))
+        if nap <= LOOK_NS { return .None }
+    }
+    .None
+}
+
+/// Whether a press of `key` now would go to the window of this program.
+priv fn hits_self(key: Key) -> bool needs { Hands } { if key.is_mouse() { Hands.is_over_self() } else { Hands.has_focus() } }
+
+/// Whether the user is holding a mouse button. Between two clicks none of them is held by the run itself.
+priv fn is_dragging(c: Course) -> bool needs { Hands } {
+    for button in [LEFT, RIGHT, MIDDLE, BACK, FORWARD] { if button != c.p.start.key && Hands.is_down(button) { return true } }
+    false
+}
+
+/// Waits while the user drags something that the next click would drop. At the pointer that is only so for the button to be pressed, as many
+/// games are played with another one held.
+priv fn yield_to_user(mut c: Course, key: Key, idle_ns: u64, asked: () -> bool, told: (Tally) -> ()) -> Option<End> needs { Hands, std.sys.Clock } {
+    let is_in_use = if c.p.follows_route { idle_ns >= ROUTE_LEAVES_NS && is_dragging(c) } else { idle_ns >= POINTER_LEAVES_NS && key.is_mouse() && Hands.is_down(key) }
+    if is_in_use { wait_for_others(mut c, .None, .None, asked, told) } else { .None }
+}
+
+/// Whether the window of this program is over the point to click. Where the system does not tell, the pointer has to be there to find out.
+priv fn is_covered(key: Key, aim: Aim) -> bool needs { Hands } { key.is_mouse() && (Hands.covers(aim.spot) ?? Hands.is_over_self()) }
+
+/// Whether the point is known to be under the window of this program before the pointer goes there.
+priv fn is_covered_already(key: Key, aim: Option<Aim>) -> bool needs { Hands } {
+    if aim is .Some(a) { key.is_mouse() && Hands.covers(a.spot) == .Some(true) } else { false }
+}
+
+/// What keeps the run from pressing `key` now, or from moving the pointer when there is no key.
+priv fn pause_for(c: Course, key: Option<Key>, aim: Option<Aim>) -> Pause needs { Hands } {
+    if key is .Some(k) && aim is .Some(a) && k.is_mouse() {
+        if is_covered(k, a) { return .OffPoint { number: a.number } }
+    } else if key is .Some(k) { if hits_self(k) { return if k.is_mouse() { .PointerElsewhere } else { .FocusElsewhere } } }
+    if is_dragging(c) { .ButtonUp } else { .Nothing }
+}
+
+/// Waits until a press of `key` goes to another program, with the time of the run standing still.
+/// Moving it away is what the user was asked to do, so where the pointer comes to rest is where it now belongs.
+priv fn wait_for_others(mut c: Course, key: Option<Key>, aim: Option<Aim>, asked: () -> bool, told: (Tally) -> ()) -> Option<End> needs { Hands, std.sys.Clock } {
+    let last = std.sys.Clock.now()
+    let rests_from = last
+    let at = Hands.pointer()
+    while true {
+        let now = std.sys.Clock.now()
+        c.begun_ns += now - last
+        last = now
+        c.expected = .None
+        let seen = Hands.pointer()
+        let pause = pause_for(c, key, aim)
+        if pause != .Nothing || seen != at { rests_from = now }
+        at = seen
+        if pause == .Nothing && (!c.p.stops_when_moved || now >= rests_from + REST_NS) { return .None }
+        if now >= c.told_ns + TELL_NS {
+            c.told_ns = now
+            told(Tally { pause, ..c.tally(now) })
+        }
+        if look(mut c, now, asked, { _ => () }) is .Some(end) { return .Some(end) }
+        std.sys.Clock.sleep(std.time.nanos(LOOK_NS))
+    }
+    .None
+}
+
+/// Lets `key` go, trying again for a while when the system refuses. False when it may still be down.
+/// `was_asked` becomes true when `start` goes down meanwhile.
+priv fn let_go(key: Key, start: Chord, mut watch: Watch, mut was_asked: bool) -> bool needs { Hands, std.sys.Clock } {
+    let until = std.sys.Clock.now() + RELEASE_PATIENCE_NS
+    while Hands.send([Stroke { key, down: false }]) == 0 {
+        if watch.pressed(start) { was_asked = true }
+        if std.sys.Clock.now() >= until { return false }
+        std.sys.Clock.sleep(std.time.nanos(RELEASE_RETRY_NS))
+    }
+    true
+}
+
+/// Keeps trying to let `key` go until it works or `asked` says to give up.
+pub fn keep_letting_go(key: Key, asked: () -> bool) -> bool needs { Hands, std.sys.Clock } {
+    while Hands.send([Stroke { key, down: false }]) == 0 {
+        if asked() { return false }
+        std.sys.Clock.sleep(std.time.nanos(RELEASE_RETRY_NS))
+    }
+    true
+}
+
+/// Waits until `key` has been up for a moment, so that whoever else listens for it has seen it go down and up. It gives up
+/// after two seconds, because Windows does not always tell that a key of the number pad came up. `asked` ends the wait.
+pub fn wait_until_up(key: Key, asked: () -> bool) needs { Hands, std.sys.Clock } {
+    let up_from = std.sys.Clock.now()
+    let until = up_from + KEY_UP_PATIENCE_NS
+    while !asked() {
+        let now = std.sys.Clock.now()
+        if now >= until { return }
+        if Hands.is_down(key) { up_from = now }
+        if now >= up_from + REST_NS { return }
+        std.sys.Clock.sleep(std.time.nanos(LOOK_NS))
+    }
+}
+
+priv fn send_to(mut c: Course, spot: Spot) -> Option<End> needs { Hands } {
+    if !Hands.move_to(spot) { return .Some(.Refused) }
+    c.expected = .None
+    c.is_moving = true
+    .None
+}
+
+/// Where the pointer is when that is not `spot`. `.None` when it is there, or when the system does not tell.
+priv fn off_target(mut c: Course, spot: Spot) -> Option<Spot> needs { Hands } {
+    let seen = Hands.pointer()
+    if seen is .Some(at) {
+        if !within(at.x, spot.x, NEAR_PX + 1) || !within(at.y, spot.y, NEAR_PX + 1) { return .Some(at) }
+        c.expected = .Some(spot)
+    }
+    c.is_moving = false
+    .None
+}
+
+/// Makes sure that the pointer is where `aim` says, and sends it back there when it is not.
+priv fn reach(mut c: Course, aim: Aim, asked: () -> bool, told: (Tally) -> ()) -> Option<End> needs { Hands, std.sys.Clock } {
+    let begun = std.sys.Clock.now()
+    while true {
+        let .Some(at) = off_target(mut c, aim.spot) else { return .None }
+        let now = std.sys.Clock.now()
+        if note_push(mut c, at, now) is .Some(end) { return .Some(end) }
+        if now >= begun + REACH_NS { return .Some(.OutOfReach { number: aim.number, at: aim.spot }) }
+        if send_to(mut c, aim.spot) is .Some(end) { return .Some(end) }
+        if off_target(mut c, aim.spot).is_none() { return .None }
+        if wait(mut c, now + MILLISECOND, asked, told) is .Some(end) { return .Some(end) }
+    }
+    .None
+}
+
+/// Makes sure that a press now lands where it should: on the point of `aim`, and never on the window of this program.
+priv fn take_aim(mut c: Course, key: Key, aim: Option<Aim>, asked: () -> bool, told: (Tally) -> ()) -> Option<End> needs { Hands, std.sys.Clock } {
+    while true {
+        if is_covered_already(key, aim) {
+            if wait_for_others(mut c, .Some(key), aim, asked, told) is .Some(end) { return .Some(end) }
+            continue
+        }
+        if aim is .Some(a) { if reach(mut c, a, asked, told) is .Some(end) { return .Some(end) } } else {
+            let now = std.sys.Clock.now()
+            if now < c.check_self_ns { return .None }
+            c.check_self_ns = now + CHECK_SELF_NS
+        }
+        if !hits_self(key) { return .None }
+        if aim is .Some(a) && key.is_mouse() && !is_covered(key, a) {
+            if send_to(mut c, a.spot) is .Some(end) { return .Some(end) }
+            if wait(mut c, std.sys.Clock.now() + MILLISECOND, asked, told) is .Some(end) { return .Some(end) }
+            continue
+        }
+        if wait_for_others(mut c, .Some(key), aim, asked, told) is .Some(end) { return .Some(end) }
+        c.check_self_ns = 0
+    }
+    .None
+}
+
+/// Presses `key` as one click of `taps` taps, spread over at most `gap` from `from`. Time spent waiting over the window of this program
+/// moves the rest of the click back. When the system will not let the key go, it is kept in `stuck`.
+priv fn tap(mut c: Course, key: Key, aim: Option<Aim>, from: u64, gap: u64, asked: () -> bool, told: (Tally) -> ()) -> Option<End> needs { Hands, std.sys.Clock } {
+    let taps = c.p.taps.to_u64()
+    let slot = std.num.min(gap / taps, if taps > 1 { TAP_NS } else { gap })
+    let held = c.p.held_ns(slot)
+    let begun = c.begun_ns
+    for i in 0..taps {
+        if take_aim(mut c, key, aim, asked, told) is .Some(end) { return .Some(end) }
+        let start = from + (c.begun_ns - begun) + i * slot
+        let end: Option<End> = .None
+        let is_batch = gap < BATCH_BELOW_NS
+        let took = if is_batch { Hands.send([Stroke { key, down: true }, Stroke { key, down: false }]) } else { Hands.send([Stroke { key, down: true }]) }
+        if took == 0 { return .Some(.Refused) }
+        let pressed = std.sys.Clock.now()
+        if took == 1 {
+            if !is_batch {
+                let until = std.num.max(start + held, pressed + held / 2)
+                end = if gap < MILLISECOND { wait(mut c, until, asked, told) } else { doze(mut c, until, asked, told) }
+            }
+            let was_asked = false
+            let is_free = let_go(key, c.p.start, mut c.watch, mut was_asked)
+            if was_asked && end.is_none() { end = .Some(.StartKey) }
+            if !is_free {
+                c.stuck = .Some(key)
+                return .Some(.Refused)
+            }
+        }
+        if i == 0 {
+            c.last_ns = pressed - c.begun_ns
+            if c.clicks == 0 { c.first_ns = c.last_ns }
+            c.clicks += 1
+        }
+        if end.is_some() { return end }
+        if !is_batch && i + 1 < taps { if wait(mut c, start + slot, asked, told) is .Some(stop) { return .Some(stop) } }
+    }
+    .None
+}
+
+/// The corner or edge stop, which works from the moment somebody asks for clicks.
+priv fn zone_under_pointer(c: Course) -> Option<End> needs { Hands } {
+    if c.p.corner_px == 0 && c.p.edge_px == 0 { return .None }
+    if Hands.pointer() is .Some(at) { stop_zone(c.p, at, c.screens) } else { .None }
+}
+
+priv fn count_down(mut c: Course, delay_ms: u64, asked: () -> bool, told: (Tally) -> ()) -> Option<End> needs { Hands, std.sys.Clock } {
+    let until = std.sys.Clock.now() + delay_ms * MILLISECOND
+    while true {
+        let now = std.sys.Clock.now()
+        if zone_under_pointer(c) is .Some(end) { return .Some(end) }
+        if now >= until { return .None }
+        if asked() { return .Some(.Asked) }
+        if is_called_off(mut c, now) { return .Some(.StartKey) }
+        if now >= c.told_ns + TELL_NS {
+            c.told_ns = now
+            told(Tally { starts_in_ms: (until - now) / MILLISECOND + 1 })
+        }
+        std.sys.Clock.sleep(std.time.nanos(std.num.min(until - now, LOOK_NS)))
+    }
+    .None
+}
+
+/// The first point of the route that cannot be clicked. On a point off the screens the system would click at the nearest edge, and a
+/// point where the pointer stops the run would end it at once.
+priv fn point_in_trouble(p: Profile, screens: [Area]) -> Option<End> {
+    if !p.follows_route || screens.is_empty() { return .None }
+    for i in 0..p.route.len() {
+        let at = Spot { x: p.route[i].x, y: p.route[i].y }
+        if !is_on_screen(screens, at) { return .Some(.OffScreen { number: i + 1, at }) }
+        if stop_zone(p, at, screens).is_some() { return .Some(.InStopZone { number: i + 1, at }) }
+    }
+    .None
+}
+
+/// Clicks until something ends it. `by_hold` says that it runs only while the start key is held.
+/// `asked` is looked at every few milliseconds and `told` hears the count ten times a second.
+pub fn run(profile: Profile, seed: u64, by_hold: bool, asked: () -> bool, told: (Tally) -> ()) -> Report needs { Hands, std.sys.Clock } {
+    let p = profile.tidied()
+    let average = p.gap_ns()
+    let rhythm = Rhythm.new(p, seed)
+    let shortest = if p.follows_route && p.uses_route_waits { SPIN_BELOW_NS } else { average.to_u64() }
+    let _ = Hands.was_nudged()
+    let echo_until_ns = if Hands.is_down(p.start.key) { std.sys.Clock.now() + ECHO_NS } else { 0 }
+    let screens = Hands.screens()
+    if point_in_trouble(p, screens) is .Some(end) { return Report { end, tally: Tally {} } }
+    Hands.get_ready()
+    if asked() { return Report { end: .Asked, tally: Tally {} } }
+    let longest = if p.follows_route && p.uses_route_waits { p.route.fold(0u64, { most, step => std.num.max(most, step.wait_ms * MILLISECOND) }) } else { average.to_u64() }
+    let is_quick = longest < ROOMY_NS
+    let c = Course {
+        by_hold, watch: Watch.begin(p.start), echo_until_ns, begun_ns: 0, looked_ns: 0, told_ns: 0, clicks: 0, first_ns: 0, last_ns: 0, expected: .None, screens, screens_ns: std.sys.Clock.now()
+        is_moving: false, is_quick, push_ns: if is_quick { std.num.max(PUSH_NS, PUSH_CLICKS * longest) } else { PUSH_NS }, pushed_px: 0, push: Spot { x: 0, y: 0 }, pushed_from_ns: 0, check_self_ns: 0, stuck: .None
+        spin_ns: if shortest < SPIN_BELOW_NS { SPIN_NS } else { 0 }
+        p
+    }
+    if count_down(mut c, c.p.delay_ms, asked, told) is .Some(end) { return Report { end, tally: Tally {} } }
+    c.begun_ns = std.sys.Clock.now()
+    c.looked_ns = c.begun_ns
+    let end = press_on(mut c, mut rhythm, average, asked, told)
+    Report { end, tally: c.tally(std.sys.Clock.now()), stuck: c.stuck }
+}
+
+/// Moves the pointer to `spot` and leaves it there until `until`, so that a window there can notice.
+priv fn go_to(mut c: Course, spot: Spot, until: u64, asked: () -> bool, told: (Tally) -> ()) -> Option<End> needs { Hands, std.sys.Clock } {
+    if c.expected.is_some() { if Hands.pointer() is .Some(at) { if note_push(mut c, at, std.sys.Clock.now()) is .Some(end) { return .Some(end) } } }
+    if send_to(mut c, spot) is .Some(end) { return .Some(end) }
+    wait(mut c, until, asked, told)
+}
+
+priv fn press_on(mut c: Course, mut rhythm: Rhythm, average: f64, asked: () -> bool, told: (Tally) -> ()) -> End needs { Hands, std.sys.Clock } {
+    let next = c.begun_ns
+    let idle_ns = if c.p.follows_route { std.u64.MAX } else { 0 }
+    let at: u64 = 0
+    while true {
+        let key = c.p.key
+        let gap = rhythm.vary(average)
+        let aim: Option<Aim> = .None
+        let settle_ns: u64 = 0
+        let begun = c.begun_ns
+        if c.p.follows_route {
+            let ix = at % c.p.route.len()
+            let step = c.p.route[ix]
+            at += 1
+            key = step.key
+            if c.p.uses_route_waits { gap = std.num.max(rhythm.vary(step.wait_ms.to_f64() * 1_000_000.0), MILLISECOND) }
+            if gap > 4 * SETTLE_NS { settle_ns = SETTLE_NS }
+            let (dx, dy) = rhythm.scatter(c.p.scatter_px)
+            let spot = Spot { x: step.x + dx, y: step.y + dy }
+            let is_outside = !c.screens.is_empty() && !is_on_screen(c.screens, spot)
+            if is_outside || stop_zone(c.p, spot, c.screens).is_some() { spot = Spot { x: step.x, y: step.y } }
+            aim = .Some(Aim { number: ix + 1, spot })
+            if yield_to_user(mut c, key, idle_ns, asked, told) is .Some(end) { return end }
+            if is_covered_already(key, aim) { if wait_for_others(mut c, .Some(key), aim, asked, told) is .Some(end) { return end } }
+            if go_to(mut c, spot, next + (c.begun_ns - begun) + settle_ns, asked, told) is .Some(end) { return end }
+        }
+        if yield_to_user(mut c, key, idle_ns, asked, told) is .Some(end) { return end }
+        idle_ns = gap
+        if c.is_out_of_time(std.sys.Clock.now()) { return .Time }
+        if tap(mut c, key, aim, next + (c.begun_ns - begun) + settle_ns, gap - settle_ns, asked, told) is .Some(end) { return end }
+        if c.p.click_limit > 0 && c.clicks >= c.p.click_limit { return .Clicks }
+        next += gap + (c.begun_ns - begun)
+        let after = std.sys.Clock.now()
+        if after > next + LATEST_NS { next = after }
+        if wait(mut c, next, asked, told) is .Some(end) { return end }
+    }
+    .Refused
+}

@@ -1,0 +1,235 @@
+namespace click
+
+/// A mouse button or a key, held as its Linux event code so a saved profile means the same on every system.
+@derive(Copy, Eq, Show, std.Json)
+pub struct Key { pub code: u16 }
+
+/// One row of the table of keys this program knows.
+pub struct KeyFacts {
+    pub code: u16
+    /// The Windows virtual key.
+    pub vk: u16
+    pub name: str
+}
+
+pub const LEFT: Key = Key { code: 272 }
+pub const RIGHT: Key = Key { code: 273 }
+pub const MIDDLE: Key = Key { code: 274 }
+pub const BACK: Key = Key { code: 275 }
+pub const FORWARD: Key = Key { code: 276 }
+pub const ESCAPE: Key = Key { code: 1 }
+pub const F6: Key = Key { code: 64 }
+
+pub const KEYS: [KeyFacts; 120] = [
+    KeyFacts { code: 272, vk: 1, name: "Left button" }
+    KeyFacts { code: 273, vk: 2, name: "Right button" }
+    KeyFacts { code: 274, vk: 4, name: "Middle button" }
+    KeyFacts { code: 275, vk: 5, name: "Back button" }
+    KeyFacts { code: 276, vk: 6, name: "Forward button" }
+    KeyFacts { code: 16, vk: 81, name: "Q" }
+    KeyFacts { code: 17, vk: 87, name: "W" }
+    KeyFacts { code: 18, vk: 69, name: "E" }
+    KeyFacts { code: 19, vk: 82, name: "R" }
+    KeyFacts { code: 20, vk: 84, name: "T" }
+    KeyFacts { code: 21, vk: 89, name: "Y" }
+    KeyFacts { code: 22, vk: 85, name: "U" }
+    KeyFacts { code: 23, vk: 73, name: "I" }
+    KeyFacts { code: 24, vk: 79, name: "O" }
+    KeyFacts { code: 25, vk: 80, name: "P" }
+    KeyFacts { code: 30, vk: 65, name: "A" }
+    KeyFacts { code: 31, vk: 83, name: "S" }
+    KeyFacts { code: 32, vk: 68, name: "D" }
+    KeyFacts { code: 33, vk: 70, name: "F" }
+    KeyFacts { code: 34, vk: 71, name: "G" }
+    KeyFacts { code: 35, vk: 72, name: "H" }
+    KeyFacts { code: 36, vk: 74, name: "J" }
+    KeyFacts { code: 37, vk: 75, name: "K" }
+    KeyFacts { code: 38, vk: 76, name: "L" }
+    KeyFacts { code: 44, vk: 90, name: "Z" }
+    KeyFacts { code: 45, vk: 88, name: "X" }
+    KeyFacts { code: 46, vk: 67, name: "C" }
+    KeyFacts { code: 47, vk: 86, name: "V" }
+    KeyFacts { code: 48, vk: 66, name: "B" }
+    KeyFacts { code: 49, vk: 78, name: "N" }
+    KeyFacts { code: 50, vk: 77, name: "M" }
+    KeyFacts { code: 2, vk: 49, name: "1" }
+    KeyFacts { code: 3, vk: 50, name: "2" }
+    KeyFacts { code: 4, vk: 51, name: "3" }
+    KeyFacts { code: 5, vk: 52, name: "4" }
+    KeyFacts { code: 6, vk: 53, name: "5" }
+    KeyFacts { code: 7, vk: 54, name: "6" }
+    KeyFacts { code: 8, vk: 55, name: "7" }
+    KeyFacts { code: 9, vk: 56, name: "8" }
+    KeyFacts { code: 10, vk: 57, name: "9" }
+    KeyFacts { code: 11, vk: 48, name: "0" }
+    KeyFacts { code: 59, vk: 112, name: "F1" }
+    KeyFacts { code: 60, vk: 113, name: "F2" }
+    KeyFacts { code: 61, vk: 114, name: "F3" }
+    KeyFacts { code: 62, vk: 115, name: "F4" }
+    KeyFacts { code: 63, vk: 116, name: "F5" }
+    KeyFacts { code: 64, vk: 117, name: "F6" }
+    KeyFacts { code: 65, vk: 118, name: "F7" }
+    KeyFacts { code: 66, vk: 119, name: "F8" }
+    KeyFacts { code: 67, vk: 120, name: "F9" }
+    KeyFacts { code: 68, vk: 121, name: "F10" }
+    KeyFacts { code: 87, vk: 122, name: "F11" }
+    KeyFacts { code: 88, vk: 123, name: "F12" }
+    KeyFacts { code: 183, vk: 124, name: "F13" }
+    KeyFacts { code: 184, vk: 125, name: "F14" }
+    KeyFacts { code: 185, vk: 126, name: "F15" }
+    KeyFacts { code: 186, vk: 127, name: "F16" }
+    KeyFacts { code: 187, vk: 128, name: "F17" }
+    KeyFacts { code: 188, vk: 129, name: "F18" }
+    KeyFacts { code: 189, vk: 130, name: "F19" }
+    KeyFacts { code: 190, vk: 131, name: "F20" }
+    KeyFacts { code: 191, vk: 132, name: "F21" }
+    KeyFacts { code: 192, vk: 133, name: "F22" }
+    KeyFacts { code: 193, vk: 134, name: "F23" }
+    KeyFacts { code: 194, vk: 135, name: "F24" }
+    KeyFacts { code: 57, vk: 32, name: "Space" }
+    KeyFacts { code: 28, vk: 13, name: "Enter" }
+    KeyFacts { code: 15, vk: 9, name: "Tab" }
+    KeyFacts { code: 1, vk: 27, name: "Escape" }
+    KeyFacts { code: 14, vk: 8, name: "Backspace" }
+    KeyFacts { code: 103, vk: 38, name: "Up" }
+    KeyFacts { code: 108, vk: 40, name: "Down" }
+    KeyFacts { code: 105, vk: 37, name: "Left arrow" }
+    KeyFacts { code: 106, vk: 39, name: "Right arrow" }
+    KeyFacts { code: 110, vk: 45, name: "Insert" }
+    KeyFacts { code: 111, vk: 46, name: "Delete" }
+    KeyFacts { code: 102, vk: 36, name: "Home" }
+    KeyFacts { code: 107, vk: 35, name: "End" }
+    KeyFacts { code: 104, vk: 33, name: "Page up" }
+    KeyFacts { code: 109, vk: 34, name: "Page down" }
+    KeyFacts { code: 12, vk: 189, name: "Minus" }
+    KeyFacts { code: 13, vk: 187, name: "Equals" }
+    KeyFacts { code: 26, vk: 219, name: "Left bracket" }
+    KeyFacts { code: 27, vk: 221, name: "Right bracket" }
+    KeyFacts { code: 39, vk: 186, name: "Semicolon" }
+    KeyFacts { code: 40, vk: 222, name: "Quote" }
+    KeyFacts { code: 41, vk: 192, name: "Backtick" }
+    KeyFacts { code: 43, vk: 220, name: "Backslash" }
+    KeyFacts { code: 51, vk: 188, name: "Comma" }
+    KeyFacts { code: 52, vk: 190, name: "Period" }
+    KeyFacts { code: 53, vk: 191, name: "Slash" }
+    KeyFacts { code: 58, vk: 20, name: "Caps lock" }
+    KeyFacts { code: 69, vk: 144, name: "Num lock" }
+    KeyFacts { code: 70, vk: 145, name: "Scroll lock" }
+    KeyFacts { code: 119, vk: 19, name: "Pause" }
+    KeyFacts { code: 99, vk: 44, name: "Print screen" }
+    KeyFacts { code: 127, vk: 93, name: "Menu" }
+    KeyFacts { code: 82, vk: 96, name: "Numpad 0" }
+    KeyFacts { code: 79, vk: 97, name: "Numpad 1" }
+    KeyFacts { code: 80, vk: 98, name: "Numpad 2" }
+    KeyFacts { code: 81, vk: 99, name: "Numpad 3" }
+    KeyFacts { code: 75, vk: 100, name: "Numpad 4" }
+    KeyFacts { code: 76, vk: 101, name: "Numpad 5" }
+    KeyFacts { code: 77, vk: 102, name: "Numpad 6" }
+    KeyFacts { code: 71, vk: 103, name: "Numpad 7" }
+    KeyFacts { code: 72, vk: 104, name: "Numpad 8" }
+    KeyFacts { code: 73, vk: 105, name: "Numpad 9" }
+    KeyFacts { code: 55, vk: 106, name: "Numpad multiply" }
+    KeyFacts { code: 78, vk: 107, name: "Numpad add" }
+    KeyFacts { code: 74, vk: 109, name: "Numpad subtract" }
+    KeyFacts { code: 83, vk: 110, name: "Numpad decimal" }
+    KeyFacts { code: 98, vk: 111, name: "Numpad divide" }
+    KeyFacts { code: 42, vk: 160, name: "Left shift" }
+    KeyFacts { code: 54, vk: 161, name: "Right shift" }
+    KeyFacts { code: 29, vk: 162, name: "Left ctrl" }
+    KeyFacts { code: 97, vk: 163, name: "Right ctrl" }
+    KeyFacts { code: 56, vk: 164, name: "Left alt" }
+    KeyFacts { code: 100, vk: 165, name: "Right alt" }
+    KeyFacts { code: 125, vk: 91, name: "Left super" }
+    KeyFacts { code: 126, vk: 92, name: "Right super" }
+]
+
+pub fn facts_of(key: Key) -> Option<KeyFacts> {
+    for row in KEYS { if row.code == key.code { return .Some(row.clone()) } }
+    .None
+}
+
+/// The keys of the number pad and what Windows calls them while Shift is held or Num Lock is off.
+priv const NUMBER_PAD: [(u16, u16); 10] = [(82, 110), (79, 107), (80, 108), (81, 109), (75, 105), (77, 106), (71, 102), (72, 103), (73, 104), (83, 111)]
+
+/// The key that Windows may report instead of `key`.
+pub fn other_name_of(key: Key) -> Option<Key> {
+    for row in NUMBER_PAD { if row.0 == key.code { return .Some(Key { code: row.1 }) } }
+    .None
+}
+
+/// Whether Shift and Num Lock change what `k` means.
+pub fn Key.is_on_number_pad(k: Key) -> bool { k.code == 76 || other_name_of(k).is_some() }
+
+pub fn Key.is_mouse(k: Key) -> bool { k.code >= LEFT.code && k.code <= FORWARD.code }
+
+pub fn Key.name(k: Key) -> str {
+    if facts_of(k) is .Some(row) { row.name.clone() } else { "Unknown key" }
+}
+
+priv fn squashed(text: str) -> str { std.text.ascii_lower_str(text).replace(" ", "").replace("-", "").replace("_", "") }
+
+/// The key a person means by `text`: any name in the table, in any case, and `left` or `right` for mouse buttons.
+pub fn key_named(text: str) -> Option<Key> {
+    let wanted = squashed(text)
+    for row in KEYS {
+        let known = squashed(row.name)
+        if known == wanted || (row.code >= LEFT.code && row.code <= FORWARD.code && known == "${wanted}button") { return .Some(Key { code: row.code }) }
+    }
+    .None
+}
+
+/// The keys held together with the start key.
+@derive(Copy, Eq, Show, std.Json)
+pub struct Mods {
+    pub ctrl: bool = false
+    pub alt: bool = false
+    pub shift: bool = false
+}
+
+priv const CTRL_KEYS: [Key; 2] = [Key { code: 29 }, Key { code: 97 }]
+priv const ALT_KEYS: [Key; 2] = [Key { code: 56 }, Key { code: 100 }]
+priv const SHIFT_KEYS: [Key; 2] = [Key { code: 42 }, Key { code: 54 }]
+priv const SUPER_KEYS: [Key; 2] = [Key { code: 125 }, Key { code: 126 }]
+
+pub fn Key.is_modifier(k: Key) -> bool {
+    has(CTRL_KEYS, k) || has(ALT_KEYS, k) || has(SHIFT_KEYS, k) || has(SUPER_KEYS, k)
+}
+
+priv fn has(keys: [Key], wanted: Key) -> bool {
+    for k in keys { if k == wanted { return true } }
+    false
+}
+
+/// A key with the modifiers that go with it.
+@derive(Copy, Eq, Show, std.Json)
+pub struct Chord {
+    pub key: Key
+    pub mods: Mods = Mods {}
+}
+
+/// Whether `k` is one of the modifiers that go with the key.
+pub fn Chord.has_mod(c: Chord, k: Key) -> bool {
+    (c.mods.ctrl && has(CTRL_KEYS, k)) || (c.mods.alt && has(ALT_KEYS, k)) || (c.mods.shift && has(SHIFT_KEYS, k))
+}
+
+pub fn Chord.name(c: Chord) -> str {
+    let ctrl = if c.mods.ctrl { "Ctrl + " } else { "" }
+    let alt = if c.mods.alt { "Alt + " } else { "" }
+    let shift = if c.mods.shift { "Shift + " } else { "" }
+    "$ctrl$alt$shift${c.key.name()}"
+}
+
+/// Reads `ctrl+shift+f6`.
+pub fn chord_named(text: str) -> Option<Chord> {
+    let mods = Mods {}
+    let parts = text.split("+")
+    for i in 0..parts.len() - 1 {
+        match squashed(parts[i]) {
+            "ctrl" | "control" => mods.ctrl = true
+            "alt" => mods.alt = true
+            "shift" => mods.shift = true
+            _ => return .None
+        }
+    }
+    if key_named(parts[parts.len() - 1]) is .Some(key) { .Some(Chord { key, mods }) } else { .None }
+}

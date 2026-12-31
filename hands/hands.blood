@@ -1,0 +1,61 @@
+/// The real mouse and keyboard, on Windows and on Linux.
+namespace hands
+
+/// Whether the desktop passes the start key on.
+@derive(Copy, Eq, Show)
+pub enum StartKey {
+    Heard
+    /// The desktop does something else with it.
+    Taken
+    /// The desktop has no way to pass on this key.
+    Unheard
+    /// The user was asked and said no.
+    Denied
+    /// The settings of the desktop give Bloodclicker another start key.
+    Moved
+    /// The desktop asks about start keys of installed programs only.
+    NeedsInstall
+}
+
+/// What this computer lets the clicker do.
+@derive(Copy, Eq, Show)
+pub struct Powers {
+    pub clicks: bool
+    pub hears_keys: bool
+    pub knows_pointer: bool
+    pub moves_pointer: bool
+    pub is_wayland: bool
+    pub start_key: StartKey = .Heard
+    /// Whether nothing is clicked because the user said no, or because the start key would not stop it.
+    pub was_refused: bool = false
+    /// Whether every key can be heard, and not only the start key. Without it a new start key has to be typed into the window.
+    pub hears_any_key: bool = true
+}
+
+pub shareable service System {
+    fn powers() -> Powers;
+    /// Makes a running Bloodclicker start or stop. False when it could not be told.
+    fn nudge() -> bool;
+    /// Names the start key. Some desktops ask the user about it and tell the program of no other key.
+    fn listen_for(_start: click.Chord) {}
+    /// Gives up waiting for the user to answer the desktop's question whether this program may click.
+    fn stop_waiting() {}
+    /// The processor time this program has used, in nanoseconds, where a graphics driver is loaded that may keep it busy for nothing.
+    fn time_spent() -> Option<u64> { .None }
+}
+
+/// Why nothing would happen, and what to do about it. Empty when all is well.
+pub fn Powers.trouble(w: Powers) -> str {
+    match w.start_key {
+        .Heard => {}
+        .Taken => return "Your desktop already uses the start key for something else, so it would not stop a run. Choose another start key, such as F7 or F8, in the window or with --start-key."
+        .Unheard => return "This desktop does not pass the start key on to Bloodclicker, so it would not stop a run. Choose one of F1 to F12, alone or with Shift, Ctrl or Alt, in the window or with --start-key. Ctrl and Alt together do not work."
+        .NeedsInstall => return "GNOME passes the start key on to installed programs only. Install Bloodclicker with its .deb, or with tools/install, and open it again."
+        .Moved => return "The settings of your desktop give Bloodclicker another start key than the one you chose here, so this one would not stop a run. Set it back there, or choose another one here, such as F7 or F8."
+        .Denied => return "You did not let Bloodclicker hear the start key, so nothing would stop a run. To be asked again, close Bloodclicker and open it again."
+    }
+    if w.was_refused { return "You did not allow Bloodclicker to control the mouse, so it cannot click. To be asked again, close Bloodclicker and open it again." }
+    if !w.clicks { return "This desktop does not let programs click by themselves. Sign in to an X11 session, or run /usr/lib/bloodclicker/linux-access (tools/linux-access if you built it yourself) and sign out and in." }
+    if !w.hears_keys { return "The start key cannot be heard here. In the settings of your desktop, add a shortcut that runs: bloodclicker toggle" }
+    ""
+}

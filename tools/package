@@ -1,0 +1,39 @@
+#!/bin/sh
+set -eu
+BLOOD_CPU=generic
+export BLOOD_CPU
+root=$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd)
+"$root/tools/build"
+version=$(sed -n 's/.*version: "\(.*\)".*/\1/p' "$root/app/package.blood")
+name=bloodclicker-$version-linux-x86_64
+stage=$(mktemp -d)
+trap 'rm -rf "$stage"' EXIT
+
+mkdir -p "$stage/$name/dist"
+cp -R "$root/dist/bin" "$root/dist/lib" "$stage/$name/dist/"
+cp -R "$root/packaging" "$root/assets" "$root/licenses" "$root/LICENSE" "$stage/$name/"
+install -D -t "$stage/$name/tools" "$root/tools/install" "$root/tools/linux-access"
+tar -C "$stage" --owner=0 --group=0 -czf "$root/dist/$name.tar.gz" "$name"
+
+DESTDIR="$stage/deb" "$root/tools/install" >/dev/null
+install -Dm644 "$root/LICENSE" "$stage/deb/usr/share/doc/bloodclicker/copyright"
+cp -R "$root/licenses" "$stage/deb/usr/share/doc/bloodclicker/"
+mkdir "$stage/deb/DEBIAN"
+cat >"$stage/deb/DEBIAN/control" <<CONTROL
+Package: bloodclicker
+Version: $version
+Architecture: amd64
+Maintainer: Mouhand Kaddo <73709175+Mouhand-Kaddo@users.noreply.github.com>
+Section: utils
+Priority: optional
+Homepage: https://github.com/Mouhand-Kaddo/bloodclicker
+Depends: libc6 (>= 2.39), libwayland-client0, libxcb1, libxcb-xtest0, libxkbcommon0, libfreetype6, libharfbuzz0b, libfontconfig1
+Recommends: mesa-vulkan-drivers, acl
+Description: Auto-clicker for the mouse and keyboard
+ Clicks the mouse or presses a key again and again, at the pointer or at a
+ list of points, from a window or from the terminal.
+CONTROL
+install -m755 "$root/packaging/prerm" "$stage/deb/DEBIAN/prerm"
+chmod -R u+rwX,go+rX,go-w "$stage/deb"
+dpkg-deb --root-owner-group --build "$stage/deb" "$root/dist/$name.deb" >/dev/null
+echo "Built dist/$name.tar.gz and dist/$name.deb"

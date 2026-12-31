@@ -1,0 +1,59 @@
+namespace hands
+
+test "records for SendInput have the size Windows expects" {
+    assert std.mem.size_of<MouseInput>() == INPUT_SIZE.to_u64()
+    assert std.mem.size_of<KeyInput>() == INPUT_SIZE.to_u64()
+}
+
+test "a left-handed mouse still gets the button that was asked for" {
+    let down = click.Stroke { key: click.LEFT, down: true }
+    assert mouse_facts(down, false) == (0x2, 0)
+    assert mouse_facts(down, true) == (0x8, 0)
+    assert mouse_facts(click.Stroke { key: click.MIDDLE, down: false }, true) == (0x40, 0)
+    assert mouse_facts(click.Stroke { key: click.FORWARD, down: true }, false) == (0x80, 2)
+}
+
+test "a left-handed mouse is listened to by the button that was asked for" {
+    assert finger_button(click.LEFT, true) == click.RIGHT
+    assert finger_button(click.RIGHT, true) == click.LEFT
+    assert finger_button(click.LEFT, false) == click.LEFT
+    assert finger_button(click.BACK, true) == click.BACK
+}
+
+test "Windows' own answers for the arrow block, Print Screen and Pause are put right" {
+    assert place_of(0x26, 0x48) == 0xe048
+    assert place_of(0x2d, 0x52) == 0xe052
+    assert place_of(0x2e, 0x53) == 0xe053
+    assert place_of(0x68, 0x48) == 0x48
+    assert place_of(0x2c, 0x54) == 0xe037
+    assert place_of(0x13, 0xe11d) == 0
+    assert place_of(0x90, 0x45) == 0x45
+    assert place_of(0xa3, 0xe01d) == 0xe01d
+}
+
+test "arrow keys are sent apart from the number pad, and keys without a place by meaning" {
+    let arrow = key_input(0x26, 0xe048, true)
+    assert arrow.flags == KEY_SCAN_CODE | KEY_EXTENDED && arrow.scan == 0x48 && arrow.vk == 0
+    let pad = key_input(0x68, 0x48, false)
+    assert pad.flags == KEY_SCAN_CODE | KEY_UP && pad.scan == 0x48
+    let odd = key_input(0x87, 0, true)
+    assert odd.flags == 0 && odd.vk == 0x87
+}
+
+test "someone who said no is told how to be asked again, and not to change the computer" {
+    let refused = Powers { clicks: false, hears_keys: true, knows_pointer: false, moves_pointer: false, is_wayland: true, was_refused: true }
+    assert refused.trouble().contains("open it again") && !refused.trouble().contains("linux-access")
+}
+
+test "a start key that would not stop a run is named, with what to do" {
+    let fine = Powers { clicks: true, hears_keys: true, knows_pointer: false, moves_pointer: true, is_wayland: true }
+    assert fine.trouble().is_empty()
+    assert Powers { start_key: .Taken, ..fine }.trouble().contains("already uses the start key")
+    assert Powers { start_key: .Unheard, ..fine }.trouble().contains("F1 to F12")
+    assert Powers { start_key: .Moved, ..fine }.trouble().contains("Set it back there")
+    assert Powers { start_key: .NeedsInstall, ..fine }.trouble().contains("tools/install")
+    assert Powers { start_key: .Denied, was_refused: true, ..fine }.trouble().contains("hear the start key")
+    assert powers_from(HEARS_KEYS | KEY_IS_TAKEN).start_key == .Taken && powers_from(HEARS_KEYS | KEY_IS_TAKEN).was_refused
+    assert powers_from(HEARS_KEYS | KEY_IS_MOVED).start_key == .Moved && powers_from(HEARS_KEYS | KEY_NEEDS_INSTALL).start_key == .NeedsInstall
+    assert powers_from(HEARS_KEYS).start_key == .Heard && !powers_from(HEARS_KEYS).was_refused
+}

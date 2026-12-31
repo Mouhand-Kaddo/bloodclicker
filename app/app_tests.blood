@@ -1,0 +1,602 @@
+namespace app
+
+priv fn ready() -> State {
+    let s = State.with(Saved {}, State {}.powers, "")
+    s.orders.clear()
+    s
+}
+
+priv fn typed(mut s: State, entry: Entry, text: str) { update(mut s, .Typed { entry, text: text.clone() }) }
+
+test "typing a speed reaches the clicker and the disk" {
+    let s = ready()
+    typed(mut s, .Amount, "33,5")
+    assert s.profile().amount == 33.5 && s.is_dirty && s.wrong.is_empty()
+    assert s.orders == [.Use(s.profile())]
+}
+
+test "nonsense is marked, changes nothing and keeps the clicker from starting" {
+    for text in ["", "abc", "-1", "0", "NaN", "inf", "1e999", "<script>", "\u{202e}5", "٣"] {
+        let s = ready()
+        typed(mut s, .Amount, text)
+        assert s.profile().amount == 20.0 && s.wrong == [Entry.Amount] && s.text_of(.Amount) == text
+        update(mut s, .Go)
+        assert !s.orders.contains(.Start)
+        typed(mut s, .Amount, "5")
+        assert s.wrong.is_empty()
+        update(mut s, .Go)
+        assert s.orders.contains(.Start)
+    }
+}
+
+test "limits take whole numbers, and nothing means no limit" {
+    let s = ready()
+    typed(mut s, .Clicks, "250")
+    assert s.profile().click_limit == 250
+    typed(mut s, .Clicks, "2.5")
+    assert s.wrong == [Entry.Clicks] && s.profile().click_limit == 250
+    typed(mut s, .Clicks, "")
+    assert s.profile().click_limit == 0 && s.wrong.is_empty()
+    typed(mut s, .Clicks, "99999999999999999999999999")
+    assert s.wrong == [Entry.Clicks]
+}
+
+test "an empty hold box means a short press" {
+    let s = ready()
+    typed(mut s, .Hold, "80")
+    assert s.profile().hold_percent == 80
+    typed(mut s, .Hold, "96")
+    assert s.wrong == [Entry.Hold]
+    typed(mut s, .Hold, "")
+    assert s.profile().hold_percent == 0 && s.wrong.is_empty()
+}
+
+test "closing hides the window only when that was chosen and the icon is there" {
+    let s = ready()
+    update(mut s, .Closing)
+    assert s.quit && s.wants_stop
+    let chosen = ready()
+    update(mut chosen, .ToggleTray)
+    assert chosen.saved.stays_in_tray && chosen.is_dirty
+    let without_icon = chosen.clone()
+    update(mut without_icon, .Closing)
+    assert without_icon.quit && !without_icon.is_hidden
+    chosen.tray_is_up = true
+    update(mut chosen, .Closing)
+    assert chosen.is_hidden && !chosen.quit && !chosen.wants_stop
+    update(mut chosen, .Asked(.Open))
+    assert !chosen.is_hidden && chosen.wants_front
+    update(mut chosen, .Asked(.Quit))
+    assert chosen.quit && chosen.wants_stop
+}
+
+test "starting from the icon shows the window when something is wrong" {
+    let s = ready()
+    s.is_hidden = true
+    s.orders.clear()
+    update(mut s, .Asked(.Go))
+    assert s.is_hidden && s.orders.contains(.Start)
+    let bad = ready()
+    bad.is_hidden = true
+    typed(mut bad, .Amount, "0")
+    bad.orders.clear()
+    update(mut bad, .Asked(.Go))
+    assert !bad.is_hidden && bad.orders.is_empty()
+}
+
+test "Start becomes Stop while it clicks" {
+    let s = ready()
+    update(mut s, .Heard(.Started { by_hold: false }))
+    update(mut s, .Go)
+    assert s.wants_stop && s.orders.is_empty()
+    update(mut s, .Heard(.Ended(click.Report { end: .Asked, tally: click.Tally { clicks: 40, elapsed_ns: 2_000_000_000, last_ns: 1_950_000_000 } })))
+    assert s.pulse == .Still && s.saved.lifetime_clicks == 40 && s.note.contains("40 clicks at 20.0 per second")
+}
+
+test "a change during a run is announced" {
+    let s = ready()
+    update(mut s, .Heard(.Started { by_hold: false }))
+    update(mut s, .PickTaps(2))
+    assert s.changed_while_beating
+}
+
+test "a chosen start key that is also the clicked key blocks the start and says why" {
+    let s = ready()
+    update(mut s, .HearClickedKey)
+    assert s.ear == .ClickedKey
+    update(mut s, .Heard(.HeardKey(.Some(click.F6))))
+    assert s.ear == .Nothing && s.trouble().contains("F6")
+}
+
+test "giving up on a new key keeps the old one" {
+    let s = ready()
+    update(mut s, .HearStartKey)
+    update(mut s, .Heard(.HeardChord(.None)))
+    assert s.profile().start.key == click.F6 && s.ear == .Nothing
+}
+
+test "a recording becomes the route" {
+    let s = ready()
+    update(mut s, .FollowRoute(true))
+    assert !s.trouble().is_empty()
+    update(mut s, .Heard(.Recorded([click.Step { x: 1, y: 2 }, click.Step { x: 3, y: 4 }])))
+    assert s.profile().route.len() == 2 && s.trouble().is_empty()
+    update(mut s, .WaitTyped { step: 1, text: "75" })
+    update(mut s, .RemoveStep(0))
+    update(mut s, .RemoveStep(9))
+    assert s.profile().route == [click.Step { x: 3, y: 4, wait_ms: 75 }]
+}
+
+test "deleting a profile asks first, and one always stays" {
+    let s = ready()
+    update(mut s, .AskToRemove)
+    assert s.asking == .Nothing
+    update(mut s, .AddProfile)
+    assert s.saved.profiles.len() == 2 && s.saved.open == 1
+    update(mut s, .AskToRemove)
+    assert s.asking == .RemoveProfile
+    update(mut s, .PickTaps(3))
+    assert s.asking == .Nothing
+    update(mut s, .AskToRemove)
+    update(mut s, .RemoveProfile)
+    assert s.saved.profiles.len() == 1 && s.saved.open == 0
+    update(mut s, .RemoveProfile)
+    assert s.saved.profiles.len() == 1
+}
+
+test "profiles do not change behind a running clicker" {
+    let s = ready()
+    update(mut s, .AddProfile)
+    update(mut s, .Heard(.Started { by_hold: false }))
+    update(mut s, .OpenProfile(0))
+    assert s.saved.open == 1
+}
+
+test "every scene can be drawn from" {
+    for name in SCENES { assert scene(name).is_some() }
+    assert scene("nothing").is_none()
+}
+
+test "numbers read well" {
+    assert count_text(0) == "0" && count_text(1234567) == "1,234,567"
+    assert number_text(20.0) == "20" && number_text(12.5) == "12.5"
+    assert rate_text(9.876) == "9.88" && rate_text(1999.6) == "2,000"
+    assert span_text(300_000_000_000.0) == "5 min" && span_text(2_500_000_000.0) == "2.5 s"
+}
+
+test "writing a speed the other way keeps the speed" {
+    let samples: [(f64, click.Unit, f64, click.Unit); 5] = [
+        (20.0, .PerSecond, 50.0, .EveryMillisecond), (5.0, .EveryMinute, 12.0, .PerHour), (3.0, .PerSecond, 333.333, .EveryMillisecond)
+        (30.0, .PerMinute, 2.0, .EverySecond), (1.0, .PerDay, 24.0, .EveryHour)
+    ]
+    for sample in samples {
+        let s = ready()
+        change(mut s) { mut p => p.amount = sample.0; p.unit = sample.1 }
+        let before = s.profile().gap_ns()
+        update(mut s, .SetAsWait(!is_wait_unit(sample.1)))
+        assert s.profile().amount == sample.2 && s.profile().unit == sample.3
+        assert (s.profile().gap_ns() - before).abs() <= before / 1000.0
+        assert s.text_of(.Amount) == number_text(sample.2)
+    }
+}
+
+test "a second press of Start before the clicker answers does nothing" {
+    let s = ready()
+    update(mut s, .Go)
+    update(mut s, .Go)
+    assert s.orders == [.Start]
+    update(mut s, .Heard(.Started { by_hold: false }))
+    update(mut s, .Heard(.Ended(click.Report { end: .Clicks, tally: click.Tally { clicks: 1 } })))
+    update(mut s, .Go)
+    assert s.orders == [.Start, .Start]
+}
+
+test "the start key is off while a number is wrong" {
+    let s = ready()
+    typed(mut s, .Amount, "x")
+    assert s.orders == [.Arm(false)] && s.trouble() == "Speed needs a number above 0."
+    assert key_hint(s).is_empty()
+    s.orders.clear()
+    typed(mut s, .Amount, "5")
+    assert s.orders.contains(.Arm(true)) && key_hint(s) == "or press F6 anywhere"
+}
+
+test "an emptied name keeps the old one and does not stop anything" {
+    let s = ready()
+    typed(mut s, .Name, "")
+    assert s.profile().name == "Default" && s.trouble().is_empty()
+}
+
+test "the hint says how the start key works right now" {
+    let s = ready()
+    update(mut s, .PickTrigger(.Hold))
+    assert key_hint(s) == "or hold F6 anywhere"
+    update(mut s, .Heard(.Started { by_hold: true }))
+    assert key_hint(s) == "Let go of F6 to stop"
+    update(mut s, .Heard(.Started { by_hold: false }))
+    assert key_hint(s) == "or press F6 to stop"
+}
+
+test "a slow run shows its clicks and never a rate of nothing" {
+    let s = ready()
+    update(mut s, .PickUnit(.EveryMinute))
+    typed(mut s, .Amount, "5")
+    update(mut s, .Heard(.Started { by_hold: false }))
+    update(mut s, .Heard(.Running(click.Tally { clicks: 3, elapsed_ns: 700_000_000_000, last_ns: 700_000_000_000 })))
+    assert headline(s).figure == "3" && headline(s).under == "clicks, next in 5:00"
+    update(mut s, .Heard(.Running(click.Tally { clicks: 3, elapsed_ns: 788_000_000_000, last_ns: 700_000_000_000 })))
+    assert headline(s).under == "clicks, next in 3:32"
+    update(mut s, .Heard(.Running(click.Tally { pause: .PointerElsewhere })))
+    assert headline(s).figure == "Waiting" && headline(s).is_advice
+}
+
+test "all points are removed only after a second answer" {
+    let s = ready()
+    update(mut s, .Heard(.Recorded(sample_route())))
+    update(mut s, .AskToClear)
+    assert s.asking == .ClearRoute && s.profile().route.len() == 3
+    update(mut s, .KeepIt)
+    assert s.asking == .Nothing && s.profile().route.len() == 3
+    update(mut s, .AskToClear)
+    update(mut s, .ClearRoute)
+    assert s.profile().route.is_empty() && s.asking == .Nothing
+}
+
+test "changes that cannot be saved are told, and closing asks once" {
+    let s = ready()
+    typed(mut s, .Amount, "7")
+    s.saved_to_disk(false)
+    assert s.is_dirty && s.note_is_bad && s.note.contains("cannot be saved")
+    update(mut s, .Closing)
+    assert !s.quit && s.note.contains("Close again")
+    update(mut s, .Closing)
+    assert s.quit
+    let well = ready()
+    typed(mut well, .Amount, "7")
+    well.saved_to_disk(false)
+    well.saved_to_disk(true)
+    assert !well.is_dirty && !well.note_is_bad
+    update(mut well, .Closing)
+    assert well.quit
+}
+
+test "a new point presses the chosen button, and each point can be changed" {
+    let s = ready()
+    update(mut s, .PickKey(click.RIGHT))
+    update(mut s, .FollowRoute(true))
+    update(mut s, .Heard(.Picked(click.Spot { x: 1, y: 2 })))
+    assert s.profile().route[0].key == click.RIGHT
+    for wanted in [click.MIDDLE, click.BACK, click.FORWARD, click.LEFT, click.RIGHT] {
+        update(mut s, .TurnStepKey(0))
+        assert s.profile().route[0].key == wanted
+    }
+    update(mut s, .TurnStepKey(7))
+    update(mut s, .PickKey(click.F6))
+    for _ in 0..4 { update(mut s, .TurnStepKey(0)) }
+    assert s.profile().route[0].key == click.F6
+    update(mut s, .TurnStepKey(0))
+    assert s.profile().route[0].key == click.LEFT
+}
+
+test "a wait that makes no sense is marked and keeps the clicker from starting" {
+    let s = ready()
+    update(mut s, .FollowRoute(true))
+    update(mut s, .Heard(.Recorded(sample_route())))
+    update(mut s, .WaitTyped { step: 1, text: "soon" })
+    assert s.wait_text(1) == "soon" && s.has_bad_wait(1) && !s.has_bad_wait(0) && !s.is_armed
+    assert s.trouble().contains("point 2") && s.profile().route[1].wait_ms == 1200
+    update(mut s, .RemoveStep(0))
+    assert s.has_bad_wait(0) && s.trouble().contains("point 1")
+    update(mut s, .WaitTyped { step: 0, text: "" })
+    assert s.wait_text(0) == "" && s.profile().route[0].wait_ms == 0 && s.trouble().is_empty() && s.is_armed
+}
+
+test "a wrong number in a box that is put away does not keep the clicker from starting" {
+    let s = ready()
+    update(mut s, .Heard(.Recorded(sample_route())))
+    typed(mut s, .Amount, "x")
+    update(mut s, .FollowRoute(true))
+    assert s.trouble().is_empty() && s.is_armed
+    update(mut s, .WaitTyped { step: 0, text: "x" })
+    update(mut s, .UseRouteWaits(false))
+    assert s.trouble().is_empty() && s.is_armed
+}
+
+test "where keys are not heard, the hint only offers what works" {
+    let s = ready()
+    s.powers = hands.Powers { clicks: true, hears_keys: false, knows_pointer: false, moves_pointer: true, is_wayland: true }
+    assert key_hint(s) == "or run: bloodclicker toggle"
+    update(mut s, .FollowRoute(true))
+    assert key_hint(s).is_empty() && s.trouble() == "Points cannot be added here. Click at the pointer instead."
+}
+
+test "a name nobody can see is shown as one that can be" {
+    assert shown_name("\u{202e}\u{200f}") == "Unnamed" && shown_name(" Farm ") == "Farm"
+    assert left_text(212_000_000_000.0) == "3:32" && left_text(3_725_000_000_000.0) == "1:02:05" && left_text(-5.0) == "0:00"
+}
+
+test "changing the settings does not change what is said about the run" {
+    let s = ready()
+    update(mut s, .PickUnit(.EveryMinute))
+    typed(mut s, .Amount, "5")
+    update(mut s, .Heard(.Started { by_hold: false }))
+    update(mut s, .Heard(.Running(click.Tally { clicks: 3, elapsed_ns: 600_000_000_000, last_ns: 600_000_000_000 })))
+    let before = headline(s).under
+    typed(mut s, .Amount, "60")
+    update(mut s, .PickTaps(3))
+    update(mut s, .PickKey(click.RIGHT))
+    assert before == "clicks, next in 5:00" && headline(s).under == before && s.changed_while_beating
+    update(mut s, .Heard(.Ended(click.Report { end: .Asked, tally: click.Tally { clicks: 3 } })))
+    assert headline(s).under == "between triple right clicks, when running"
+}
+
+test "the open profile is brought into sight, and one that is in sight stays put" {
+    let by = Scrolled { at: 40.0, most: 200.0, view: 100.0 }
+    assert way_to_open(0, by) == -40.0 && way_to_open(2, by) == 0.0 && way_to_open(8, by) == 164.0
+    assert shows_all(8, Scrolled { most: 170.0, view: 100.0 }) && !shows_all(9, Scrolled { most: 170.0, view: 100.0 }) && shows_all(1, Scrolled { view: 100.0 })
+}
+
+test "the icon says what the start key does" {
+    let s = ready()
+    assert tray_tip(s).contains("F6 starts it")
+    update(mut s, .PickTrigger(.Hold))
+    assert tray_tip(s).contains("Hold F6")
+    update(mut s, .Heard(.Started { by_hold: true }))
+    assert tray_tip(s).contains("Let go of F6")
+    update(mut s, .Heard(.Ended(click.Report { end: .StartKey, tally: click.Tally {} })))
+    typed(mut s, .Amount, "x")
+    assert tray_tip(s).contains("cannot start")
+}
+
+test "a speed is only called measured once there is enough to measure" {
+    let s = ready()
+    typed(mut s, .Amount, "1")
+    update(mut s, .Heard(.Started { by_hold: false }))
+    update(mut s, .Heard(.Running(click.Tally { clicks: 1, elapsed_ns: 100_000_000 })))
+    assert headline(s).figure == "1" && headline(s).under == "clicks per second"
+    update(mut s, .Heard(.Running(click.Tally { clicks: 10, elapsed_ns: 9_100_000_000, last_ns: 9_000_000_000 })))
+    assert headline(s).figure == "1.00" && headline(s).under == "clicks per second, measured"
+}
+
+test "the end of a run says what it came to" {
+    let p = click.Profile {}
+    let slow = click.Report { end: .Asked, tally: click.Tally { clicks: 3, elapsed_ns: 700_000_000_000, last_ns: 600_000_000_000 } }
+    assert report_text(slow, p) == "Stopped. 3 clicks in 11 min 40 s."
+    assert report_text(click.Report { end: .Clicks, tally: click.Tally { clicks: 1, elapsed_ns: 100_000_000 } }, p) == "Done. The click limit was reached. 1 click."
+    let ten = click.Report { end: .Asked, tally: click.Tally { clicks: 10, elapsed_ns: 9_100_000_000, last_ns: 9_000_000_000 } }
+    assert report_text(ten, click.Profile { key: click.F6 }) == "Stopped. 10 presses of F6 at 1.00 per second."
+    assert noun(click.Profile { follows_route: true, taps: 2, route: [click.Step { x: 1, y: 1, key: click.F6 }] }, false) == "double presses"
+}
+
+test "a new name counts at once, also during a run" {
+    let s = ready()
+    update(mut s, .Heard(.Started { by_hold: false }))
+    typed(mut s, .Name, "Farm")
+    assert !s.changed_while_beating && s.saved.profiles[0].name == "Farm"
+}
+
+test "Start works again when the clicker left a start out" {
+    let s = ready()
+    update(mut s, .Go)
+    update(mut s, .Heard(.LeftOut(.TooSoon)))
+    update(mut s, .Go)
+    assert s.orders == [.Start, .Start]
+}
+
+test "settings that must not be written over are announced once" {
+    let s = ready()
+    typed(mut s, .Amount, "7")
+    s.cannot_keep()
+    assert !s.is_dirty && s.note_is_bad && s.note.contains("cannot be saved")
+    typed(mut s, .Amount, "8")
+    s.cannot_keep()
+    assert s.note.is_empty()
+}
+
+test "a point gets a new position and keeps its place, button and wait" {
+    let s = ready()
+    update(mut s, .FollowRoute(true))
+    update(mut s, .Heard(.Recorded(sample_route())))
+    s.orders.clear()
+    update(mut s, .PickAgain(1))
+    assert s.ear == .Points && s.orders == [.PickPoints]
+    update(mut s, .Heard(.Picked(click.Spot { x: 7, y: 8 })))
+    update(mut s, .Heard(.Picked(click.Spot { x: 9, y: 9 })))
+    assert s.wants_stop && s.profile().route.len() == 3
+    assert s.profile().route[1] == click.Step { x: 7, y: 8, key: click.RIGHT, wait_ms: 1200 }
+    update(mut s, .Heard(.PickingDone))
+    s.wants_stop = false
+    update(mut s, .PickPoints)
+    update(mut s, .Heard(.Picked(click.Spot { x: 1, y: 1 })))
+    assert s.profile().route.len() == 4
+}
+
+test "a run that starts by itself takes back an open question" {
+    let s = ready()
+    update(mut s, .AddProfile)
+    update(mut s, .AskToRemove)
+    update(mut s, .Heard(.Started { by_hold: false }))
+    assert s.asking == .Nothing
+}
+
+test "a button that stays down is named, also when Start does nothing because of it" {
+    let s = ready()
+    update(mut s, .Heard(.Started { by_hold: false }))
+    update(mut s, .Heard(.Ended(click.Report { end: .Refused, tally: click.Tally {}, stuck: .Some(click.LEFT) })))
+    assert s.note_is_bad && s.note.contains("may still be held down")
+    update(mut s, .PickTaps(2))
+    update(mut s, .Go)
+    update(mut s, .Heard(.LeftOut(.Stuck(click.LEFT))))
+    assert s.note.starts_with("Nothing starts yet.") && !s.is_starting
+}
+
+test "a recording lands in the profile it was made for" {
+    let s = ready()
+    update(mut s, .Heard(.Recorded(sample_route())))
+    update(mut s, .AddProfile)
+    update(mut s, .Record)
+    update(mut s, .OpenProfile(0))
+    assert s.saved.open == 1
+}
+
+test "giving up on a recording keeps the points that were there" {
+    for way in [Msg.GiveUp, Msg.GoBack, Msg.Closing, Msg.Asked(.Quit)] {
+        let s = ready()
+        s.saved.stays_in_tray = true
+        s.tray_is_up = true
+        update(mut s, .Heard(.Recorded(sample_route())))
+        update(mut s, .Record)
+        update(mut s, way.clone())
+        assert s.wants_stop
+        update(mut s, .Heard(.Recorded([click.Step { x: 9, y: 9 }])))
+        assert s.profile().route == sample_route() && s.ear == .Nothing && s.note.contains("as they were")
+        update(mut s, .Record)
+        update(mut s, .StopListening)
+        update(mut s, .Heard(.Recorded([click.Step { x: 9, y: 9 }])))
+        assert s.profile().route.len() == 1
+    }
+}
+
+test "someone whose changes cannot be saved keeps being told" {
+    let s = ready()
+    update(mut s, .PickTaps(2))
+    s.saved_to_disk(false)
+    update(mut s, .PickTaps(3))
+    assert s.note_is_bad && s.note.contains("cannot be saved")
+    update(mut s, .Closing)
+    assert !s.quit
+    update(mut s, .PickTaps(1))
+    update(mut s, .Closing)
+    assert !s.quit
+    update(mut s, .Closing)
+    assert s.quit
+}
+
+test "nothing can be changed behind the back of someone who is choosing a position" {
+    let s = ready()
+    update(mut s, .Heard(.Recorded(sample_route())))
+    update(mut s, .AddProfile)
+    update(mut s, .PickAgain(1))
+    let before = s.saved.clone()
+    for msg in [Msg.AddProfile, Msg.RemoveProfile, Msg.OpenProfile(0), Msg.RemoveStep(0)] { update(mut s, msg.clone()) }
+    assert s.saved == before
+    update(mut s, .GoBack)
+    s.wants_stop = false
+    update(mut s, .Heard(.Picked(click.Spot { x: 7, y: 8 })))
+    assert s.saved == before
+}
+
+test "a new start key can be typed into the window where the desktop tells of no other key" {
+    let s = ready()
+    s.powers.hears_any_key = false
+    s.orders.clear()
+    update(mut s, .HearStartKey)
+    assert s.ear == .StartKey && s.orders.is_empty()
+    let chord = click.Chord { key: click.key_named("k") ?? click.ESCAPE, mods: click.Mods { ctrl: true } }
+    update(mut s, .KeyTyped(chord))
+    assert s.ear == .Nothing && s.profile().start == chord
+    update(mut s, .KeyTyped(click.Chord { key: click.ESCAPE }))
+    assert s.profile().start == chord
+    for way in [Msg.GiveUp, Msg.StopListening, Msg.GoBack] {
+        update(mut s, .HearClickedKey)
+        update(mut s, way.clone())
+        assert s.ear == .Nothing && !s.wants_stop && s.profile().key == click.LEFT
+    }
+}
+
+test "the window knows the keys that can be typed" {
+    let all = typed_keys()
+    assert all.len() == 99
+    for typed in all { assert click.facts_of(typed.key).is_some() }
+}
+
+test "after a refusal the window says what the computer knows about it" {
+    let s = ready()
+    s.powers.was_refused = true
+    update(mut s, .Heard(.Started { by_hold: false }))
+    update(mut s, .Heard(.Ended(click.Report { end: .Refused, tally: click.Tally {} })))
+    assert s.note_is_bad && s.note.contains("did not allow")
+}
+
+/// How many frames a second-by-second look at a program that uses `share` of a processor leads to, in a minute of turns every 20 ms.
+priv fn calming_frames(share: f64, is_idle: bool) -> u64 {
+    let c = Calmer {}
+    let drawn: u64 = 0
+    for turn in 1u64..3_000 {
+        let now = turn * 20_000_000
+        if c.wants_frame(now, .Some((now.to_f64() * share).to_u64()), is_idle) { drawn += 1 }
+    }
+    drawn
+}
+
+test "extra frames are drawn only against a driver that never rests, and not without end" {
+    assert calming_frames(0.01, true) == 0 && calming_frames(0.4, true) == 0
+    assert calming_frames(1.0, false) == 0
+    let most = calming_frames(1.0, true)
+    assert most > 400 && most < 500
+    let c = Calmer {}
+    for turn in 1u64..500 { assert !c.wants_frame(turn * 20_000_000, .None, true) }
+}
+
+test "a limit written with marks between the thousands is not cut short" {
+    let s = ready()
+    for row in [("5,000", 5_000u64), ("5.000", 5_000), ("1 000 000", 1_000_000), ("250", 250)] {
+        update(mut s, .Typed { entry: .Clicks, text: row.0.clone() })
+        assert s.profile().click_limit == row.1 && !s.is_wrong()
+    }
+    for text in ["5,00", "5.5", ",500", "5,0000"] {
+        update(mut s, .Typed { entry: .Clicks, text: text.clone() })
+        assert s.is_wrong() && s.profile().click_limit == 250
+    }
+    for row in [("1,000", 1000.0f64), ("1,5", 1.5), ("0,125", 0.125), ("1.250", 1.25)] {
+        update(mut s, .Typed { entry: .Amount, text: row.0.clone() })
+        assert s.profile().amount == row.1
+    }
+}
+
+test "the icon next to the clock says what a run is waiting for" {
+    let s = ready()
+    update(mut s, .Heard(.Started { by_hold: false }))
+    update(mut s, .Heard(.Running(click.Tally { pause: .FocusElsewhere })))
+    assert tray_tip(s) == "Bloodclicker is waiting. Click the program that should get the keys"
+}
+
+test "a key that comes in after Cancel changes nothing" {
+    let s = ready()
+    let before = s.profile()
+    update(mut s, .HearStartKey)
+    update(mut s, .GiveUp)
+    update(mut s, .Heard(.HeardChord(.Some(click.Chord { key: click.MIDDLE }))))
+    update(mut s, .HearClickedKey)
+    update(mut s, .GiveUp)
+    update(mut s, .Heard(.HeardKey(.Some(click.MIDDLE))))
+    assert s.profile() == before && s.ear == .Nothing
+}
+
+test "the Cancel button of a dialog drops what still comes in" {
+    let s = ready()
+    update(mut s, .Heard(.Recorded(sample_route())))
+    let before = s.profile()
+    update(mut s, .HearStartKey)
+    update(mut s, .StopListening)
+    update(mut s, .Heard(.HeardChord(.Some(click.Chord { key: click.MIDDLE }))))
+    update(mut s, .HearClickedKey)
+    update(mut s, .StopListening)
+    update(mut s, .Heard(.HeardKey(.Some(click.MIDDLE))))
+    update(mut s, .PickAgain(0))
+    update(mut s, .StopListening)
+    update(mut s, .Heard(.Picked(click.Spot { x: 7, y: 8 })))
+    update(mut s, .Heard(.PickingDone))
+    assert s.profile() == before && s.ear == .Nothing
+}
+
+test "a start key that can start nothing says so when the window is closed" {
+    let s = ready()
+    update(mut s, .Heard(.LeftOut(.NotReady)))
+    assert !s.note_is_bad
+    s.is_hidden = true
+    update(mut s, .Heard(.LeftOut(.NotReady)))
+    let once = s.warnings
+    update(mut s, .Heard(.LeftOut(.NotReady)))
+    assert s.note_is_bad && s.warnings == once + 1
+}

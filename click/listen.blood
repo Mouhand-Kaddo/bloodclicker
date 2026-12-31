@@ -1,0 +1,66 @@
+namespace click
+
+priv const RECORD_LOOK_NS: u64 = 2_000_000
+priv const LISTEN_LOOK_NS: u64 = 8_000_000
+priv const RECORDED: [Key; 5] = [LEFT, RIGHT, MIDDLE, BACK, FORWARD]
+
+/// Waits for a key to be pressed and returns it with its modifiers. Escape, and `asked`, give up.
+/// Keys that are already held, and the left and right buttons, are not listened to.
+pub fn hear_chord(asked: () -> bool) -> Option<Chord> needs { Hands, std.sys.Clock } {
+    let held: Vec<bool> = [Hands.is_down(Key { code: row.code }) for row in KEYS]
+    while !asked() {
+        for i in 0..KEYS.len() {
+            let key = Key { code: KEYS[i].code }
+            if key.is_modifier() || key == LEFT || key == RIGHT { continue }
+            let down = Hands.is_down(key)
+            if down && !held[i] { return if key == ESCAPE { .None } else { .Some(Chord { key, mods: held_mods() }) } }
+            held[i] = down
+        }
+        std.sys.Clock.sleep(std.time.nanos(LISTEN_LOOK_NS))
+    }
+    .None
+}
+
+/// Tells `found` where the pointer is each time the start key goes down, until Escape or `asked`.
+pub fn pick_points(start: Chord, asked: () -> bool, found: (Spot) -> ()) needs { Hands, std.sys.Clock } {
+    let watch = Watch.begin(start)
+    let escape = Watch.begin(Chord { key: ESCAPE })
+    while !asked() && !escape.pressed(Chord { key: ESCAPE }) {
+        if watch.pressed(start) { if Hands.pointer() is .Some(at) { found(at) } }
+        std.sys.Clock.sleep(std.time.nanos(LISTEN_LOOK_NS))
+    }
+}
+
+/// Writes down every click and the time between them, until the start key or `asked`. Escape throws them away.
+/// Clicks on this program's own window are left out. The last click waits as long as the one before it.
+pub fn record(start: Chord, asked: () -> bool, heard: (u64) -> ()) -> Vec<Step> needs { Hands, std.sys.Clock } {
+    let route: Vec<Step> = []
+    let watch = Watch.begin(start)
+    let escape = Watch.begin(Chord { key: ESCAPE })
+    let held: Vec<bool> = [Hands.is_down(k) for k in RECORDED]
+    let last_ns: u64 = 0
+    while !asked() && !watch.pressed(start) && route.len() < LONGEST_ROUTE {
+        if escape.pressed(Chord { key: ESCAPE }) { return [] }
+        for i in 0..RECORDED.len() {
+            let down = Hands.is_down(RECORDED[i])
+            let fresh = down && !held[i]
+            held[i] = down
+            if !fresh || Hands.is_over_self() { continue }
+            let .Some(at) = Hands.pointer() else { continue }
+            let now = std.sys.Clock.now()
+            if !route.is_empty() {
+                let before = route.len() - 1
+                route[before].wait_ms = std.num.clamp((now - last_ns + 500_000) / 1_000_000, 1, LONGEST_WAIT_MS)
+            }
+            last_ns = now
+            route.push(Step { x: at.x, y: at.y, key: RECORDED[i] })
+            heard(route.len())
+        }
+        std.sys.Clock.sleep(std.time.nanos(RECORD_LOOK_NS))
+    }
+    if route.len() > 1 {
+        let last = route.len() - 1
+        route[last].wait_ms = route[last - 1].wait_ms
+    }
+    route
+}

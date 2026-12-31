@@ -1,0 +1,117 @@
+#!/bin/sh
+set -eu
+here=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
+packaging=$here
+[ -e "$packaging/70-bloodclicker.rules" ] || packaging=$here/../packaging
+rules=/etc/udev/rules.d/70-bloodclicker.rules
+modules=/etc/modules-load.d/bloodclicker.conf
+quirks_folder=/usr/share/libinput
+quirks=$quirks_folder/90-bloodclicker.quirks
+
+usage() {
+  echo "usage: $0 [--yes]    let Bloodclicker click and hear its start key on other Wayland desktops" >&2
+  echo "       $0 --remove   take that back" >&2
+  exit 2
+}
+
+explain() {
+  cat <<WARNING
+This lets Bloodclicker click and hear its start key on Wayland desktops that offer no other way.
+X11, Hyprland, sway, KDE Plasma 6 and GNOME do not need it.
+
+What it costs you: EVERY app you run while you are logged in will be able to
+  - read everything typed on your keyboards, passwords included
+  - press keys and click as if it were you
+Linux cannot give this to one app only. To take it back: $0 --remove
+
+It adds three files:
+WARNING
+  printf '  %s\n' "$rules" "$modules" "$quirks"
+}
+
+confirm() {
+  printf 'Go on? [y/N] '
+  answer=
+  read -r answer || true
+  case "$answer" in
+    y | Y | yes | Yes | YES) ;;
+    *) echo "Nothing was changed."; exit 1 ;;
+  esac
+}
+
+refresh_devices() {
+  udevadm control --reload
+  udevadm trigger --action=change --subsystem-match=input
+  [ ! -e /sys/class/misc/uinput ] || udevadm trigger --action=change /sys/class/misc/uinput
+  udevadm settle --timeout=10 || true
+}
+
+add_as_root() {
+  install -Dm644 "$packaging/70-bloodclicker.rules" "$rules"
+  mkdir -p "$(dirname -- "$modules")"
+  echo uinput >"$modules"
+  chmod 644 "$modules"
+  [ ! -d "$quirks_folder" ] || install -m644 "$packaging/90-bloodclicker.quirks" "$quirks"
+  modprobe uinput || echo "linux-access: uinput could not be loaded now. Restart the computer." >&2
+  refresh_devices
+  echo "Done. Sign out and in once, then start Bloodclicker."
+}
+
+is_shared_by_bloodclicker() {
+  properties=$(udevadm info --query=property --name="$1" 2>/dev/null) || return 1
+  printf '%s\n' "$properties" | grep -qE '^(DEVNAME=/dev/uinput|ID_INPUT_KEYBOARD=1|ID_INPUT_MOUSE=1)$'
+}
+
+shared_devices() {
+  for device in /dev/uinput /dev/input/event*; do
+    if [ -e "$device" ] && is_shared_by_bloodclicker "$device"; then echo "$device"; fi
+  done
+}
+
+is_open_to_someone() { [ -n "$(getfacl --absolute-names --skip-base "$1")" ]; }
+
+is_shared_by_another_rule() {
+  udevadm info --query=property --name="$1" | grep -qE '^CURRENT_TAGS=.*:uaccess:'
+}
+
+close_devices() {
+  for device in $(shared_devices); do
+    if is_open_to_someone "$device" && ! is_shared_by_another_rule "$device"; then setfacl -b "$device"; fi
+  done
+}
+
+remove_as_root() {
+  for program in setfacl getfacl; do
+    command -v "$program" >/dev/null || {
+      echo "linux-access: $program is missing, so nothing was changed. Install the package \"acl\", then run this again." >&2
+      exit 1
+    }
+  done
+  rm -f "$rules" "$modules" "$quirks"
+  udevadm control --reload
+  refresh_devices
+  close_devices
+  sleep 1
+  close_devices
+  failed=0
+  for device in $(shared_devices); do
+    is_open_to_someone "$device" || continue
+    if is_shared_by_another_rule "$device"; then
+      echo "linux-access: $device stays open, because another program on this computer has a rule for that." >&2
+    else
+      echo "linux-access: $device is still open to your apps." >&2
+      failed=1
+    fi
+  done
+  [ "$failed" = 0 ] || { echo "Not everything was taken back. Restart the computer, then run this again." >&2; exit 1; }
+  echo "Removed. Restart the computer so that apps which are already open lose access too."
+}
+
+case "${1:-}" in
+  '') explain; confirm; exec sudo "$0" --add-as-root ;;
+  --yes) explain; exec sudo "$0" --add-as-root ;;
+  --remove) exec sudo "$0" --remove-as-root ;;
+  --add-as-root) add_as_root ;;
+  --remove-as-root) remove_as_root ;;
+  *) usage ;;
+esac
