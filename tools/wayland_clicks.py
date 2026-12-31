@@ -54,11 +54,13 @@ SHORTCUTS_OF_SWAY = ("bindsym F6", "bindsym --locked F6", "bindsym --to-code F6"
 MODES = ("resize", "odd; (l)ock, it's $HOME", """it's "quoted""")
 
 
-def refuse_where_somebody_works(desktop: Desktop):
-    """Goes on only when every click must end up in the desktop of this test."""
+def refuse_where_somebody_works(desktop: Desktop, may_reach_kernel: bool = False):
+    """Goes on only when every click must end up in the desktop of this test, or when the whole machine is there for the test."""
     if "DISPLAY" in desktop.inside:
         sys.exit("X11 is reachable, so nothing was clicked.")
-    if any(os.access(path, os.R_OK | os.W_OK) for path in ("/dev/uinput", *map(str, Path("/dev/input").glob("event*")))):
+    if not may_reach_kernel and any(
+        os.access(path, os.R_OK | os.W_OK) for path in ("/dev/uinput", *map(str, Path("/dev/input").glob("event*")))
+    ):
         sys.exit("This user can reach the real mouse and keyboard, so nothing was clicked.")
     if Connection(desktop.path).server != desktop.server.pid:
         sys.exit("The display belongs to another desktop, so nothing was clicked.")

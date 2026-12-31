@@ -31,6 +31,7 @@
 #include <xcb/xtest.h>
 
 #define DEVICE_NAME "Bloodclicker"
+#define FIRST_KEYS 0xfffffffeull
 #define MAX_DEVICES 1024
 #define CODES (KEY_MAX + 1)
 #define KEY_BYTES (CODES / 8)
@@ -64,6 +65,7 @@ struct device {
     bool open;
     bool keyboard;
     bool is_behind;
+    bool is_hidden_keyboard;
     int fd;
     struct timespec judged;
     uint8_t held[KEY_BYTES];
@@ -102,6 +104,7 @@ static struct {
     int32_t pointed_y;
     struct device devices[MAX_DEVICES];
     int device_end;
+    bool has_hidden_keyboard;
     uint64_t scanned_ns;
     uint64_t state_ns;
     uint64_t focus_ns;
@@ -584,8 +587,27 @@ static void get_ready(void) {
     open_ears();
 }
 
+static bool read_fact(const char *device, const char *fact, char *text, size_t size) {
+    char path[320];
+    snprintf(path, sizeof path, "/sys/class/input/%s/device/%s", device, fact);
+    FILE *file = fopen(path, "re");
+    bool is_read = file && fgets(text, (int)size, file);
+    if (file) fclose(file);
+    if (is_read) text[strcspn(text, "\n")] = 0;
+    return is_read;
+}
+
+static bool is_keyboard_of_somebody(const char *device) {
+    char title[80], kinds[256];
+    if (!read_fact(device, "name", title, sizeof title) || strcmp(title, DEVICE_NAME) == 0) return false;
+    if (!read_fact(device, "capabilities/key", kinds, sizeof kinds)) return false;
+    const char *last = strrchr(kinds, ' ');
+    return (strtoull(last ? last + 1 : kinds, NULL, 16) & FIRST_KEYS) == FIRST_KEYS;
+}
+
 static void judge_device(int folder, const char *name, struct device *device) {
     int fd = openat(folder, name, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+    device->is_hidden_keyboard = fd < 0 && is_keyboard_of_somebody(name);
     if (fd < 0) return;
     char title[80] = "";
     uint8_t kinds[KEY_BYTES] = {0};
@@ -601,18 +623,21 @@ static void judge_device(int folder, const char *name, struct device *device) {
 static void scan_devices(void) {
     DIR *folder = opendir("/dev/input");
     if (!folder) return;
+    bool has_hidden_keyboard = false;
     for (struct dirent *entry; (entry = readdir(folder));) {
         unsigned number;
         struct stat facts;
         if (sscanf(entry->d_name, "event%u", &number) != 1 || number >= MAX_DEVICES) continue;
         if (fstatat(dirfd(folder), entry->d_name, &facts, 0) != 0) continue;
         struct device *device = &self.devices[number];
-        if (device->open || same_time(device->judged, facts.st_ctim)) continue;
+        if (device->open) continue;
+        if (!same_time(device->judged, facts.st_ctim)) judge_device(dirfd(folder), entry->d_name, device);
         device->judged = facts.st_ctim;
-        judge_device(dirfd(folder), entry->d_name, device);
+        has_hidden_keyboard |= device->is_hidden_keyboard;
         if (device->open && (int)number >= self.device_end) self.device_end = (int)number + 1;
     }
     closedir(folder);
+    self.has_hidden_keyboard = has_hidden_keyboard;
 }
 
 static bool read_device(struct device *device) {
@@ -708,6 +733,7 @@ static void read_x(void) {
 }
 
 static bool hears_a_keyboard(void) {
+    if (self.has_hidden_keyboard) return false;
     for (int i = 0; i < self.device_end; i++)
         if (self.devices[i].open && self.devices[i].keyboard) return true;
     return false;
@@ -719,11 +745,14 @@ static void open_ears(void) {
     if (!hears_a_keyboard()) shortcuts_open();
 }
 
+static bool is_start_key_answered(void) { return !self.wayland || ears_hear_keys() || hears_a_keyboard() || shortcuts_are_answered(); }
+
 static void get_permission(bool anew) {
-    if (!needs_permission() || (permission_is_given() && shortcuts_are_answered()) || !permission_is_possible()) return;
+    bool asks_to_click = needs_permission();
+    if (asks_to_click ? !permission_is_possible() || (permission_is_given() && shortcuts_are_answered()) : is_start_key_answered()) return;
     pthread_mutex_unlock(&lock);
-    if (shortcuts_wait_for_answer() && shortcuts_start_key() == KEY_IS_HEARD) permission_ask(anew);
-    if (permission_is_given()) shortcuts_wait_for_answer();
+    if (shortcuts_wait_for_answer() && asks_to_click && shortcuts_start_key() == KEY_IS_HEARD) permission_ask(anew);
+    if (asks_to_click && permission_is_given()) shortcuts_wait_for_answer();
     pthread_mutex_lock(&lock);
 }
 
@@ -790,7 +819,7 @@ int32_t bloodclicker_send(uint32_t code, uint32_t down) {
     get_ready();
     bool may_press = down && can_be_stopped();
     if (may_press) get_permission(false);
-    may_press = may_press && judge_start_key() == KEY_IS_HEARD;
+    may_press = may_press && is_start_key_answered() && judge_start_key() == KEY_IS_HEARD;
     bool sent = !self.leaving && (down ? may_press && hold(code) : release(code));
     pthread_mutex_unlock(&lock);
     return sent;

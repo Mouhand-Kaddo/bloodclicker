@@ -64,6 +64,9 @@ KDE Plasma 6 and GNOME ask you on the first start, and remember the answer:
 - **GNOME** asks twice. Press Add for the start key. Then turn on Allow Remote Interaction and press Share. It asks about the
   start key again whenever you change it.
 
+If your user may write to `/dev/uinput`, as with the package `steam-devices`, Bloodclicker clicks through that. Then KDE asks
+nothing, and GNOME asks only about the start key.
+
 If you say no, Bloodclicker does not click, and it asks again only when you start it anew. GNOME shows a sign at the top of the
 screen while Bloodclicker may click.
 

@@ -20,6 +20,11 @@ priv struct Bench {
     sweeps: Option<Sweep> = .None
     screens: Vec<Area> = [Area { left: -1920, top: 0, right: 1920, bottom: 1080 }]
     nudged_at: u64 = std.u64.MAX
+    /// Until when a held shortcut nudges again and again, first after `nudge_delay_ns`.
+    nudged_until: u64 = 0
+    nudge_delay_ns: u64 = 500_000_000
+    /// How much time passes each time somebody looks for a nudge.
+    nudge_look_ns: u64 = 0
     drag_at: u64 = std.u64.MAX
     drag_to: Spot = Spot { x: 0, y: 0 }
     over_self_until: u64 = 0
@@ -109,8 +114,14 @@ priv layer FakeHands: Hands needs { Lab } {
     fn was_nudged() -> bool {
         let due = false
         Lab.with { mut b =>
+            b.now += b.nudge_look_ns
             due = b.now >= b.nudged_at
-            if due { b.nudged_at = std.u64.MAX }
+            if due {
+                b.nudged_at += b.nudge_delay_ns
+                b.nudge_delay_ns = 30 * MS
+                while b.nudged_at <= b.now { b.nudged_at += b.nudge_delay_ns }
+                if b.nudged_at >= b.nudged_until { b.nudged_at = std.u64.MAX }
+            }
         }
         due
     }
@@ -817,5 +828,16 @@ test "one press of the start key that also runs toggle counts once" {
         let stop: Vec<Press> = [Press { key: F6, from_ns: 3_000 * MS, to_ns: 3_080 * MS }]
         let told = told_by([.Start], Bench { presses: stop, nudged_at: 3_004 * MS }, 200 * MS) { _ => false }
         assert starts(told) == 1 && told[told.len() - 1] is .Ended(r) && r.end == .StartKey
+    }
+}
+
+test "holding a key whose shortcut runs toggle again and again stops a run and starts none" {
+    provide { std.sys.Threads = std.sys.Threads.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
+        for (held_ms, delay_ms) in [(300u64, 500u64), (700, 500), (740, 600), (1_200, 1_000)] {
+            let held = Bench { nudged_at: 3_000 * MS, nudged_until: (3_000 + held_ms) * MS, nudge_delay_ns: delay_ms * MS, nudge_look_ns: 20 * MS }
+            let told = told_by([.Start], move held, 1_000 * MS) { _ => false }
+            assert told[told.len() - 1] is .Ended(r) && r.end == .StartKey
+            assert starts(told) == if delay_ms < 750 { 1 } else { 2 }
+        }
     }
 }

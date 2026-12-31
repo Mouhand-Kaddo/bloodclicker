@@ -57,8 +57,9 @@ pub struct Report {
 
 priv const MILLISECOND: u64 = 1_000_000
 /// A desktop can give one press of the start key to this program and also to a shortcut that runs `bloodclicker toggle`.
-/// A toggle that comes within this time of the key is the same press.
-pub const ECHO_NS: u64 = 500 * MILLISECOND
+/// While a shortcut's key is held, the desktop runs it again and again, for the first time after half a second or a little more.
+/// A toggle that comes within this time of the key, or of the toggle before it, is the same press.
+pub const ECHO_NS: u64 = 750 * MILLISECOND
 priv const LOOK_NS: u64 = 4 * MILLISECOND
 priv const TELL_NS: u64 = 100 * MILLISECOND
 priv const LATEST_NS: u64 = 50 * MILLISECOND

@@ -36,6 +36,7 @@ from clicker_under_test import (
 )
 from dbus.lowlevel import SignalMessage
 from ei_person import Person
+from uinput_clicks import Witness
 from wayland_clicks import Test, pairs, refuse_where_somebody_works, strokes
 from wayland_desktops import Desktop
 from wayland_wire import Window
@@ -361,13 +362,48 @@ class PortalTest(Test):
         self.checks.that("the start key alone does nothing there", going and run.poll() is None)
         run.send_signal(signal.SIGINT)
         report(run, 5)
-        daemon = subprocess.Popen(["/usr/libexec/gsd-media-keys"], env=self.desktop.inside, stderr=subprocess.DEVNULL)
+        self.start_shortcut_of_readme()
+        self.stops_after("through the shortcut of the README", lambda: None)
+        self.portal_window()
+
+    def start_shortcut_of_readme(self) -> subprocess.Popen:
+        """The program of GNOME that runs custom shortcuts belongs to its session, which this test does not have."""
+        places = [folder for folder in ("/usr/libexec", "/usr/lib") if Path(folder, "gsd-media-keys").exists()]
+        daemon = subprocess.Popen([f"{places[0]}/gsd-media-keys"], env=self.desktop.inside, stderr=subprocess.DEVNULL)
         self.clicker.runs.append(daemon)
         time.sleep(2)
         self.use_custom_shortcut("bloodclicker toggle")
         time.sleep(1)
-        self.stops_after("through the shortcut of the README", lambda: None)
-        self.portal_window()
+        return daemon
+
+    def held_shortcut(self):
+        """GNOME runs a shortcut again and again while its key is held. That is one press, which stops the window for good."""
+        if not self.is_gnome:
+            return
+        daemon = self.start_shortcut_of_readme()
+        app = self.open_window()
+        for seconds in (0.05, 0.3, 0.7, 1.0, 1.5):
+            self.person.tap(KEY_F6)
+            going = eventually(self.clicks_now, 5)
+            time.sleep(1)
+            self.tap_start_key(seconds)
+            time.sleep(0.2)
+            stopped = not self.clicks_now()
+            time.sleep(0.4)
+            stays = not self.clicks_now()
+            self.checks.that(
+                f"a tap starts the window and holding the key for {seconds} s stops it",
+                (going, stopped, stays) == (True,) * 3,
+                (going, stopped, stays),
+            )
+            if not stays:
+                self.clicker.toggle()
+                time.sleep(1)
+        for ended in (app, daemon):
+            ended.terminate()
+            ended.wait(5)
+        self.set_setting(MEDIA_KEYS, "custom-keybindings", "[]")
+        self.window.take()
 
     def not_installed(self):
         """GNOME asks about start keys of programs that are in the app menu, and gives the others no answer that helps."""
@@ -376,7 +412,7 @@ class PortalTest(Test):
         entry = self.desktop.folder / f".local/share/applications/{APP_ID}.desktop"
         hidden = entry.rename(self.desktop.folder / "hidden")
         time.sleep(1)
-        self.is_refused("a start key without an installed program", "--start-key f9", "Run tools/install")
+        self.is_refused("a start key without an installed program", "--start-key f9", "or with tools/install")
         hidden.rename(entry)
         time.sleep(1)
 
@@ -733,6 +769,7 @@ USUAL = [
     "changes",
     "clashes",
     "slow_settings",
+    "held_shortcut",
     "icon",
     "not_installed",
     "two_at_once",
@@ -744,7 +781,110 @@ USUAL = [
     "portal_gone",
     "desktop_gone",
 ]
-WITHOUT_START_KEY = ["clicks", "places", "leaving", "toggle_shortcut", "speed", "desktop_gone"]
+WITHOUT_START_KEY = ["clicks", "places", "leaving", "toggle_shortcut", "held_shortcut", "speed", "desktop_gone"]
+
+
+class KernelTest(PortalTest):
+    """The user may write to /dev/uinput, so the clicks go to the kernel and need no permission. The start key still does."""
+
+    def __init__(self, desktop: PortalDesktop, program: str, driver: str):
+        super().__init__(desktop, program, driver)
+        self.witness = Witness("/dev/host-input", goes_first=False)
+
+    def presses(self) -> list[int]:
+        return [s.at_ns for s in self.witness.seen if s.type == 1 and s.code == LEFT and s.value == 1]
+
+    def is_up(self) -> bool:
+        return [s.value for s in self.witness.seen if s.type == 1 and s.code == LEFT][-1:] != [1]
+
+    def answered(self, name: str, answer: Callable[[subprocess.Popen], object], end: str):
+        """GNOME offers no way to take a question back, so after Ctrl+C the person closes it."""
+        self.witness.take()
+        run = self.clicker.run("--cps 20", asks=False)
+        asked = self.is_asked()
+        time.sleep(2)
+        before = self.presses()
+        begun = time.monotonic()
+        answer(run)
+        said = report(run, 8)
+        took = time.monotonic() - begun
+        if not self.is_back():
+            self.person.tap(KEY_ESC)
+        self.checks.that("the question can be closed", self.is_back())
+        self.checks.that("the kernel gets no click while GNOME asks about the start key", asked and not before, (asked, len(before)))
+        self.checks.that(
+            f"{name} ends the run at once without a click", said["end"] == end and took < 2 and not self.presses(), (said, took)
+        )
+
+    def stops_from_first_click(self, name: str):
+        run = self.clicker.run("--cps 50", asks=False)
+        going = eventually(self.presses, 5)
+        self.tap_start_key()
+        said = report(run, 5)
+        time.sleep(0.1)
+        self.checks.that(
+            f"the start key stops a run {name}", going and said["end"] == "start_key" and self.is_up(), (said, len(self.presses()))
+        )
+        self.witness.take()
+
+    def everything(self):
+        said = json.loads(self.clicker.output("check", "--json"))
+        self.checks.that("it may click and hear the start key", said["clicks"] and said["hears_keys"], said)
+        if self.asks_about_keys:
+            self.answered("Escape", lambda run: self.person.tap(KEY_ESC), "refused")
+            self.answered("Ctrl+C", lambda run: run.send_signal(signal.SIGINT), "asked")
+            self.answered_yes()
+        for i in range(12):
+            self.stops_from_first_click(f"at its first click ({i + 1})")
+        focused = self.is_back()
+        run = self.clicker.run("--cps 20 --clicks 5", asks=False)
+        asked = self.is_asked(2)
+        said = report(run, 5)
+        passed = focused and not asked and said["end"] == "clicks" and len(self.presses()) == 5
+        self.checks.that("nothing else is asked", passed, (focused, asked, said))
+        self.witness.take()
+        self.is_refused("a letter as start key", "--start-key a", "Choose one of F1 to F12")
+        self.checks.that("and the kernel got no click", not self.presses(), len(self.presses()))
+        if self.is_gnome:
+            self.loses_ears()
+        run = self.clicker.run("--every 5s --hold 95", asks=False)
+        held = eventually(self.presses, 5)
+        run.send_signal(signal.SIGINT)
+        said = report(run, 5)
+        time.sleep(0.1)
+        self.checks.that("Ctrl+C lets go of a held button", held and said["end"] == "asked" and self.is_up(), said)
+
+    def answered_yes(self):
+        self.witness.take()
+        run = self.clicker.run("--cps 50", asks=False)
+        asked = self.is_asked()
+        before = self.presses()
+        self.person.tap(KEY_LEFTALT, KEY_A)
+        going = eventually(self.presses, 5)
+        self.tap_start_key()
+        said = report(run, 5)
+        self.is_back()
+        passed = asked and not before and going and said["end"] == "start_key" and self.is_up()
+        self.checks.that(
+            "after Add it clicks, and the start key stops it from the first click on", passed, (asked, len(before), going, said)
+        )
+        self.witness.take()
+
+    def loses_ears(self):
+        """The program that passes on the start key dies in the middle of a run."""
+        run = self.clicker.run("--cps 20", asks=False)
+        going = eventually(self.presses, 5)
+        self.kill_portal()
+        time.sleep(4)
+        self.tap_start_key()
+        said = report(run, 15)
+        self.checks.that(
+            "a run that lost the start key can be stopped or ends by itself", going and said["end"] in ("start_key", "refused"), said
+        )
+        self.checks.that("with the button up", self.is_up())
+        time.sleep(2)
+        self.witness.take()
+        self.stops_from_first_click("after that")
 
 
 def main():
@@ -752,6 +892,10 @@ def main():
     kind, program, driver = sys.argv[1:4]
     parts = sys.argv[4:] or USUAL
     signal.signal(signal.SIGINT, signal.default_int_handler)
+    if parts == ["kernel"]:
+        if os.environ.get("BLOODCLICKER_THROWAWAY_MACHINE") != "yes":
+            sys.exit("This clicks on the whole computer. Run it only in a throwaway sandbox: tools/test-boat")
+        visit(kind, program, driver, parts).finish()
     checks = visit(kind, program, driver, parts)
     if kind == "kde" and not sys.argv[4:]:
         checks.failures += visit(kind, program, driver, ["really_locked"]).failures
@@ -762,15 +906,20 @@ def visit(kind: str, program: str, driver: str, parts: list[str]) -> Checks:
     with tempfile.TemporaryDirectory(prefix="bc", dir="/tmp", ignore_cleanup_errors=True) as folder:
         desktop = PortalDesktop(kind, Path(folder))
         try:
-            refuse_where_somebody_works(desktop)
-            test = PortalTest(desktop, program, driver)
+            refuse_where_somebody_works(desktop, may_reach_kernel=parts == ["kernel"])
+            test = (KernelTest if parts == ["kernel"] else PortalTest)(desktop, program, driver)
             try:
+                if parts == ["kernel"]:
+                    test.everything()
+                    return test.checks
                 if parts is USUAL and not test.hears_keys:
                     parts = WITHOUT_START_KEY
                 for part in ("first_use", *parts):
                     getattr(test, part)()
             finally:
                 test.clicker.stop_all()
+                if parts == ["kernel"]:
+                    test.witness.close()
         finally:
             if os.environ.get("BLOODCLICKER_LOGS"):
                 for log in Path(folder).glob("*.log"):

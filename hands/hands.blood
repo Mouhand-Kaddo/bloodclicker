@@ -50,7 +50,7 @@ pub fn Powers.trouble(w: Powers) -> str {
         .Heard => {}
         .Taken => return "Your desktop already uses the start key for something else, so it would not stop a run. Choose another start key, such as F7 or F8, in the window or with --start-key."
         .Unheard => return "This desktop does not pass the start key on to Bloodclicker, so it would not stop a run. Choose one of F1 to F12, alone or with Shift, Ctrl or Alt, in the window or with --start-key. Ctrl and Alt together do not work."
-        .NeedsInstall => return "GNOME passes the start key on to installed programs only. Run tools/install, then open Bloodclicker again."
+        .NeedsInstall => return "GNOME passes the start key on to installed programs only. Install Bloodclicker with its .deb, or with tools/install, and open it again."
         .Moved => return "The settings of your desktop give Bloodclicker another start key than the one you chose here, so this one would not stop a run. Set it back there, or choose another one here, such as F7 or F8."
         .Denied => return "You did not let Bloodclicker hear the start key, so nothing would stop a run. To be asked again, close Bloodclicker and open it again."
     }

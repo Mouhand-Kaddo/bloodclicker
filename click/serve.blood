@@ -51,13 +51,12 @@ priv fn is_over(stops: std.sync.Channel<bool>) -> bool { stops.try_recv() is .Ok
 
 priv fn drain(stops: std.sync.Channel<bool>) { while stops.try_recv() is .Ok(_) {} }
 
-priv fn run_told(p: Profile, by_hold: bool, stops: std.sync.Channel<bool>, news: std.sync.Channel<News>) -> Option<Key> needs { Hands, std.sys.Clock } {
+priv fn run_told(p: Profile, by_hold: bool, stops: std.sync.Channel<bool>, news: std.sync.Channel<News>) -> Report needs { Hands, std.sys.Clock } {
     drain(stops)
     let _ = news.try_send(.Started { by_hold })
     let report = run(p, std.sys.Clock.now(), by_hold, { => is_over(stops) }, { t => let _ = news.try_send(.Running(t)) })
-    let stuck = report.stuck
-    let _ = news.try_send(.Ended(report))
-    stuck
+    let _ = news.try_send(.Ended(report.clone()))
+    report
 }
 
 /// Lets go of a key that the last run could not let go.
@@ -65,8 +64,10 @@ priv fn try_to_free(mut stuck: Option<Key>) needs { Hands } {
     if stuck is .Some(key) { if Hands.send([Stroke { key, down: false }]) > 0 { stuck = .None } }
 }
 
-/// Until when a toggle is only the echo of the key that ended the run.
-priv fn echo_end(start: Chord) -> u64 needs { Hands, std.sys.Clock } { if Hands.is_down(start.key) { std.sys.Clock.now() + ECHO_NS } else { 0 } }
+/// Until when a toggle is only the echo of the press that ended the run, or else of the one before it.
+priv fn echo_end(ended: Report, start: Chord, before: u64) -> u64 needs { Hands, std.sys.Clock } {
+    if ended.end == .StartKey || Hands.is_down(start.key) { std.sys.Clock.now() + ECHO_NS } else { before }
+}
 
 priv fn hindrance(stuck: Option<Key>, is_too_soon: bool, is_busy: () -> bool) -> Option<Hindrance> {
     if stuck is .Some(key) { .Some(.Stuck(key)) } else if is_too_soon { .Some(.TooSoon) } else if is_busy() { .Some(.Elsewhere) } else { .None }
@@ -99,9 +100,10 @@ pub fn serve(orders: std.sync.Channel<Order>, stops: std.sync.Channel<bool>, new
                     .Use(next) => p = next.clone()
                     .Arm(on) => is_armed = on
                     .Start => if hindrance(stuck, has_just_run || !p.trouble().is_empty(), is_busy) is .Some(why) { let _ = news.try_send(.LeftOut(why)) } else {
-                        stuck = run_told(Profile { delay_ms: std.num.max(p.delay_ms, BUTTON_DELAY_MS), ..p.clone() }, false, stops, news)
+                        let ended = run_told(Profile { delay_ms: std.num.max(p.delay_ms, BUTTON_DELAY_MS), ..p.clone() }, false, stops, news)
+                        stuck = ended.stuck
                         has_just_run = true
-                        echo_until = echo_end(p.start)
+                        echo_until = echo_end(ended, p.start, echo_until)
                     }
                     .HearChord => {
                         let heard = hear_chord({ => try_to_free(mut stuck); is_over(stops) })
@@ -125,8 +127,9 @@ pub fn serve(orders: std.sync.Channel<Order>, stops: std.sync.Channel<bool>, new
         }
         let now = std.sys.Clock.now()
         let by_key = watch.pressed_alone(p.start)
-        let by_toggle = Hands.was_nudged() && now >= echo_until
-        if by_key { echo_until = now + ECHO_NS }
+        let was_nudged = Hands.was_nudged()
+        let by_toggle = was_nudged && now >= echo_until
+        if by_key || was_nudged { echo_until = now + ECHO_NS }
         if by_toggle || by_key {
             if !is_armed || !p.trouble().is_empty() {
                 let _ = news.try_send(.LeftOut(.NotReady))
@@ -136,9 +139,10 @@ pub fn serve(orders: std.sync.Channel<Order>, stops: std.sync.Channel<bool>, new
                 if why is .Stuck(_) { let _ = news.try_send(.LeftOut(why)) }
                 continue
             }
-            stuck = run_told(p, by_key && p.trigger == .Hold, stops, news)
+            let ended = run_told(p, by_key && p.trigger == .Hold, stops, news)
+            stuck = ended.stuck
             has_just_run = true
-            echo_until = echo_end(p.start)
+            echo_until = echo_end(ended, p.start, echo_until)
             watch = Watch.begin(p.start)
         }
     }

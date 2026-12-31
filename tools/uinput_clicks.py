@@ -36,19 +36,21 @@ class Seen:
     at_ns: int
 
 
-def clicker_devices() -> list[str]:
+def clicker_devices(folder: str = "/dev/input") -> list[str]:
     found = []
     for name in sorted(Path("/sys/class/input").glob("event*/device/name")):
         with contextlib.suppress(OSError):
             if name.read_text().strip() == "Bloodclicker":
-                found.append(f"/dev/input/{name.parts[-3]}")
+                found.append(f"{folder}/{name.parts[-3]}")
     return found
 
 
 class Witness:
     """Reads the clicker's devices the way a desktop does."""
 
-    def __init__(self):
+    def __init__(self, folder: str = "/dev/input", goes_first: bool = True):
+        self.folder = folder
+        self.goes_first = goes_first
         self.seen: list[Seen] = []
         self.times_fallen_behind = 0
         self.opened: dict[str, int] = {}
@@ -62,9 +64,10 @@ class Witness:
         subprocess.run(["sudo", "-n", "chrt", "-R", "-f", "-p", "10", str(threading.get_native_id())], check=True)
 
     def watch(self):
-        self.go_first()
+        if self.goes_first:
+            self.go_first()
         while self.wanted.is_set():
-            for path in clicker_devices() if len(self.opened) < 2 else []:
+            for path in clicker_devices(self.folder) if len(self.opened) < 2 else []:
                 if path not in self.opened:
                     with contextlib.suppress(OSError):
                         self.opened[path] = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
@@ -97,12 +100,12 @@ class Witness:
 class Keyboard:
     """A keyboard someone plugs in and types on."""
 
-    def __init__(self):
+    def __init__(self, name: str = "Test keyboard"):
         self.fd = os.open("/dev/uinput", os.O_WRONLY)
         fcntl.ioctl(self.fd, UI_SET_EVBIT, EV_KEY)
         for code in range(1, 128):
             fcntl.ioctl(self.fd, UI_SET_KEYBIT, code)
-        fcntl.ioctl(self.fd, UI_DEV_SETUP, struct.pack("4H80sI", 3, 1, 2, 3, b"Test keyboard", 0))
+        fcntl.ioctl(self.fd, UI_DEV_SETUP, struct.pack("4H80sI", 3, 1, 2, 3, name.encode(), 0))
         fcntl.ioctl(self.fd, UI_DEV_CREATE)
 
     def key(self, code: int, down: bool):
@@ -176,6 +179,25 @@ def check_start_key(checks: Checks, clicker: Clicker, witness: Witness, keyboard
     said = report(run, 5)
     checks.that("bloodclicker toggle stops it", said["end"] == "start_key", said)
     witness.take()
+
+
+def check_hidden_keyboard(checks: Checks, clicker: Clicker):
+    """Somebody types on a keyboard that this user may not read, although another one can be read."""
+
+    def hears() -> bool:
+        return json.loads(clicker.output("check", "--json"))["hears_keys"]
+
+    hidden = Keyboard("Hidden keyboard")
+    time.sleep(1.5)
+    node = next(
+        name.parts[-3] for name in Path("/sys/class/input").glob("event*/device/name") if name.read_text().strip() == "Hidden keyboard"
+    )
+    subprocess.run(["sudo", "-n", "setfacl", "-b", f"/dev/input/{node}"], check=True)
+    subprocess.run(["sudo", "-n", "chmod", "600", f"/dev/input/{node}"], check=True)
+    promised = hears()
+    hidden.close()
+    time.sleep(0.5)
+    checks.that("a start key on a keyboard that cannot be read is not promised", not promised and hears(), promised)
 
 
 def check_taps(checks: Checks, clicker: Clicker, witness: Witness, keyboard: Keyboard):
@@ -266,6 +288,7 @@ def main():
         time.sleep(1)
         check_start_key(checks, clicker, witness, keyboard)
         check_taps(checks, clicker, witness, keyboard)
+        check_hidden_keyboard(checks, clicker)
         check_clicks(checks, clicker, witness)
         check_places(checks, clicker, witness)
         check_leaving(checks, clicker, witness)
