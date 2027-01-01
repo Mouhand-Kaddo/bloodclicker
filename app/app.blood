@@ -1,6 +1,6 @@
 namespace app
 
-pub const VERSION: str = "0.1.0"
+pub const VERSION: str = "0.1.1"
 
 priv fn size_in(text: str) -> (f32, f32) {
     let parts = text.split("x")
