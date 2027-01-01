@@ -12,6 +12,8 @@ priv fn frame_of(w: f32, h: f32) -> Frame {
 priv fn is_narrow(width: f32) -> bool { width < 760.0 }
 
 priv const SLOW_NS: f64 = 2_000_000_000.0
+/// Above this many a second, many programs cannot keep up.
+priv const LAGGY_PER_SECOND: f64 = 1_000.0
 priv const LABEL_W: f32 = 118.0
 priv const SETTINGS_W: f32 = 640.0
 
@@ -322,6 +324,14 @@ priv fn ticks(mut v: ui.View<Msg>, body: (mut ui.View<Msg>, f32) -> ()) {
 
 priv fn after(mut v: ui.View<Msg>, key: str, text: str) { words(mut v, key, text, BODY, palette().quiet) }
 
+/// What to know about a speed this high. Empty for most speeds.
+priv fn speed_note(gap_ns: f64) -> str {
+    if gap_ns >= 1_000_000_000.0 / LAGGY_PER_SECOND { return "" }
+    let lag = "Some programs may lag at this speed."
+    if gap_ns > 1_000_000_000.0 / click.FASTEST_PER_SECOND { return lag }
+    "${count_text(click.FASTEST_PER_SECOND.to_u64())} per second is the fastest. $lag"
+}
+
 priv fn speed_part(s: State, mut v: ui.View<Msg>) {
     let pr = s.profile()
     let per: [(click.Unit, str); 4] = [(.PerSecond, "second"), (.PerMinute, "minute"), (.PerHour, "hour"), (.PerDay, "day")]
@@ -341,7 +351,8 @@ priv fn speed_part(s: State, mut v: ui.View<Msg>) {
             if !is_wait { after(mut v, "each", "per") }
             for u in if is_wait { every } else { per } { chip_said(mut v, u.1, ChipWords { label: u.1.clone(), said: if is_wait { "Time in ${u.1}" } else { "Clicks per ${u.1}" } }, pr.unit == u.0, .PickUnit(u.0)) }
         }
-        if pr.gap_ns() <= 1_000_000_000.0 / click.FASTEST_PER_SECOND { line(mut v, "limit", "") { mut v => after(mut v, "fastest", "${count_text(click.FASTEST_PER_SECOND.to_u64())} per second is the fastest.") } }
+        let note = speed_note(pr.gap_ns())
+        if !note.is_empty() { line(mut v, "limit", "") { mut v => after(mut v, "fastest", note) } }
     }
 }
 

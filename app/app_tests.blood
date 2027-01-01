@@ -600,3 +600,13 @@ test "a start key that can start nothing says so when the window is closed" {
     update(mut s, .Heard(.LeftOut(.NotReady)))
     assert s.note_is_bad && s.warnings == once + 1
 }
+
+test "a note about lag shows above 1000 per second" {
+    let lag = "Some programs may lag at this speed."
+    assert speed_note(click.gap_ns(20.0, .PerSecond)) == ""
+    assert speed_note(click.gap_ns(1_000.0, .PerSecond)) == ""
+    assert speed_note(click.gap_ns(1.0, .EveryMillisecond)) == ""
+    assert speed_note(click.gap_ns(1_001.0, .PerSecond)) == lag
+    assert speed_note(click.gap_ns(0.5, .EveryMillisecond)) == lag
+    assert speed_note(click.gap_ns(99_999_999.0, .PerSecond)) == "10,000 per second is the fastest. $lag"
+}

@@ -1,7 +1,7 @@
 namespace app
 
 /// The states `--headless-render` can draw.
-pub const SCENES: [str; 28] = ["still", "beating", "slow", "countdown", "waiting", "held", "waits", "route", "ended", "refused", "sure", "listening", "wrong", "wrong-run", "bad-wait", "long-key", "slow-end", "fastest", "moving", "replacing", "focus", "typing", "many", "key", "no-points", "wayland", "taken", "hostile"]
+pub const SCENES: [str; 29] = ["still", "beating", "slow", "countdown", "waiting", "held", "waits", "route", "ended", "refused", "sure", "listening", "wrong", "wrong-run", "bad-wait", "long-key", "slow-end", "fast", "fastest", "moving", "replacing", "focus", "typing", "many", "key", "no-points", "wayland", "taken", "hostile"]
 
 priv fn hostile_name() -> str {
     let name = "<script>alert(1)</script>\u{1FA78}\u{202e}صورة-النظام"
@@ -95,6 +95,10 @@ pub fn scene(name: str) -> Option<State> {
             update(mut still, .OpenProfile(2))
             update(mut still, .Heard(.Started { by_hold: false }))
             update(mut still, .Heard(.Ended(click.Report { end: .Moved, tally: click.Tally { clicks: 3, elapsed_ns: 700_000_000_000, last_ns: 600_000_000_000 } })))
+            .Some(move still)
+        }
+        "fast" => {
+            update(mut still, .Typed { entry: .Amount, text: "1001" })
             .Some(move still)
         }
         "fastest" => {
