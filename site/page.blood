@@ -3,7 +3,7 @@ namespace site
 pub const ADDRESS: str = "https://bloodclicker.bloodpkgs.org/"
 pub const SOURCE: str = "https://github.com/Mouhand-Kaddo/bloodclicker"
 /// The release that the download buttons get.
-pub const RELEASE: str = "0.1.0"
+pub const RELEASE: str = "0.1.1"
 /// Show Google Search Console whose site this is, at its address now and at the one before. Without them, the owner loses access there.
 priv const GOOGLE_PROOFS: [str; 2] = ["L4tUDNYlD_Y9qsqbFMoSGJW9y4Pw8MK7LhnBc7cwHDE", "c-RjnxYIuvmdYFGw_eXNx-ZGgicoywBe0WRmz7epzqQ"]
 
